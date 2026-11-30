@@ -17,7 +17,9 @@
 //! | `req.query.x` / `req.body.x`    | [`param`]`(&query, "x")`                |
 //! | `app.listen(port, ...)`         | [`serve`]                               |
 //! | PKCE's S256 (chapter 10)        | [`pkce_challenge`]                      |
+//! | JWT access tokens (chapter 11)  | [`JwtToken`]                            |
 
+use core::fmt;
 use std::{
     collections::HashMap,
     fs,
@@ -36,12 +38,136 @@ use base64::{
     engine::general_purpose::{STANDARD as BASE64, URL_SAFE_NO_PAD},
 };
 use rand::{Rng, distr::Alphanumeric};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 // Re-exported so exercises can write `context! { key => value }` without
 // adding minijinja to their own Cargo.toml.
 pub use minijinja::context;
+
+// ---------------------------------------------------------------------------
+// JSON Web Tokens (chapter 11)
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JwtHeader {
+    pub alg: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub typ: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kid: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Audience {
+    Single(String),
+    Multiple(Vec<String>),
+}
+impl Audience {
+    pub fn contains(&self, expected: &str) -> bool {
+        match self {
+            Audience::Single(s) => s == expected,
+            Audience::Multiple(list) => list.iter().any(|s| s == expected),
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct JwtClaims {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iss: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sub: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exp: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub nbf: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iat: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aud: Option<Audience>,
+    pub jti: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub client_id: Option<String>,
+    #[serde(flatten)]
+    pub extra: HashMap<String, Value>,
+}
+
+#[derive(Debug)]
+pub struct JwtToken {
+    pub header: JwtHeader,
+    pub claims: JwtClaims,
+    pub signature: Vec<u8>, // waiting on this for next chap
+}
+
+#[derive(Debug)]
+pub enum JwtError {
+    InvalidFormat,
+    Base64(base64::DecodeError),
+    Json(serde_json::Error),
+}
+
+impl fmt::Display for JwtError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            JwtError::InvalidFormat => write!(f, "Jwt must have exactly 3 dot separated segments"),
+            JwtError::Base64(e) => write!(f, "Base64 url decode error: {e}"),
+            JwtError::Json(e) => write!(f, "JSON error : {e}"),
+        }
+    }
+}
+impl std::error::Error for JwtError {}
+impl From<base64::DecodeError> for JwtError {
+    fn from(err: base64::DecodeError) -> Self {
+        JwtError::Base64(err)
+    }
+}
+
+impl From<serde_json::Error> for JwtError {
+    fn from(err: serde_json::Error) -> Self {
+        JwtError::Json(err)
+    }
+}
+impl JwtToken {
+    pub fn encode(&self) -> Result<String, JwtError> {
+        let header_json = serde_json::to_vec(&self.header)?;
+        let claims_json = serde_json::to_vec(&self.claims)?;
+
+        let header_b64 = URL_SAFE_NO_PAD.encode(header_json);
+        let claims_b64 = URL_SAFE_NO_PAD.encode(claims_json);
+        Ok(format!("{header_b64}.{claims_b64}."))
+    }
+
+    pub fn decode(token: &str) -> Result<Self, JwtError> {
+        let mut parts = token.split('.');
+        let (Some(header_b64), Some(claims_b64), Some(sig), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(JwtError::InvalidFormat);
+        };
+        let header_bytes = URL_SAFE_NO_PAD.decode(header_b64)?;
+        let claims_bytes = URL_SAFE_NO_PAD.decode(claims_b64)?;
+        // ignore sig for now
+        let header = serde_json::from_slice(&header_bytes)?;
+        let claims = serde_json::from_slice(&claims_bytes)?;
+        Ok(JwtToken {
+            header,
+            claims,
+            signature: sig.as_bytes().into(),
+        })
+    }
+
+    pub fn has_scope(&self, expected_scope: &str) -> bool {
+        match self.claims.scope.as_ref() {
+            Some(scope) => scope.split(' ').any(|v| v == expected_scope),
+            None => false,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------
 // Random strings

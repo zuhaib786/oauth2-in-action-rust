@@ -24,8 +24,8 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use oauth_common::{Db, context, param, parse_form, render};
-use serde_json::{Value, json};
+use oauth_common::{Db, JwtToken, context, param, parse_form, render};
+use serde_json::json;
 use tokio::sync::Mutex;
 use tower_http::{
     cors::{AllowOrigin, CorsLayer},
@@ -37,6 +37,12 @@ const REALM: &str = "localhost:9002";
 
 /// The only origin whose pages may call these APIs from a browser.
 const CLIENT_ORIGIN: &str = "http://localhost:9000";
+
+/// Tokens must come from this authorization server and name us as audience.
+const ISSUER: &str = "http://localhost:9001/";
+const AUDIENCE: &str = "http://localhost:9002/";
+
+const CLOCK_SKEW_SECS: u64 = 60;
 
 /// CORS for the client app's origin and nobody else. `list` (unlike `exact`)
 /// leaves the header out entirely when the origin doesn't match.
@@ -104,10 +110,10 @@ impl IntoResponse for Refusal {
 /// the authorization server writes to. Returns the stored token record (with
 /// its `client_id`, `scope`, ...).
 fn get_access_token(
-    db: &Db,
+    _db: &Db,
     headers: &HeaderMap,
     form: &HashMap<String, String>,
-) -> Result<Value, Refusal> {
+) -> Result<JwtToken, Refusal> {
     let from_header = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -123,12 +129,47 @@ fn get_access_token(
         (None, None) => return Err(Refusal::NoToken),
     };
 
-    let found = db.find_one(|doc| doc["access_token"] == in_token.as_str());
-    match &found {
-        Some(_) => println!("We found a matching token: {in_token}"),
-        None => println!("No matching token was found."),
+    let jwt: JwtToken = JwtToken::decode(&in_token).map_err(|_| Refusal::InvalidToken)?;
+    if jwt.header.alg != "none" {
+        return Err(Refusal::InvalidToken);
     }
-    found.ok_or(Refusal::InvalidToken)
+    // Media types are case-insensitive, so "AT+JWT" counts too.
+    let typ_ok = jwt.header.typ.as_deref().is_some_and(|typ| {
+        typ.eq_ignore_ascii_case("at+jwt") || typ.eq_ignore_ascii_case("application/at+jwt")
+    });
+    if !typ_ok {
+        return Err(Refusal::InvalidToken);
+    }
+    // An exact match: RFC 9068 §4.
+    if jwt.claims.iss.as_deref() != Some(ISSUER) {
+        return Err(Refusal::InvalidToken);
+    }
+    if !jwt.claims.aud.as_ref().is_some_and(|aud| aud.contains(AUDIENCE)) {
+        return Err(Refusal::InvalidToken);
+    }
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("System clock before unix")
+        .as_secs();
+    if !jwt
+        .claims
+        .exp
+        .is_some_and(|exp| now < exp.saturating_add(CLOCK_SKEW_SECS))
+    {
+        return Err(Refusal::InvalidToken);
+    }
+    if jwt
+        .claims
+        .nbf
+        .is_some_and(|nbf| nbf > now.saturating_add(CLOCK_SKEW_SECS))
+    {
+        return Err(Refusal::InvalidToken);
+    }
+    if !jwt.signature.is_empty() {
+        return Err(Refusal::InvalidToken);
+    }
+    Ok(jwt)
+    // I am aware of the race condition of the checks above in terms of time but that is fine
 }
 
 /// Is this body a form we may look for a token in? (RFC 6750 §2.2)
@@ -152,19 +193,15 @@ fn has_form_body(method: &Method, headers: &HeaderMap) -> bool {
 /// `requireAccessToken` Express middleware.
 struct AccessToken {
     /// The token's record from the database: `client_id`, `scope`, ...
-    record: Value,
+    record: JwtToken,
     /// The request's form body. We had to read the body to look for a token
     /// in it, so handlers that need other form fields get them from here.
     form: HashMap<String, String>,
 }
 
 impl AccessToken {
-    /// True if the token was issued with this scope. Stored scopes are a JSON
-    /// list like `["read", "write"]`.
-    fn has_scope(&self, scope: &str) -> bool {
-        self.record["scope"]
-            .as_array()
-            .is_some_and(|scopes| scopes.iter().any(|s| s == scope))
+    pub fn has_scope(&self, scope: &str) -> bool {
+        self.record.has_scope(scope)
     }
 }
 
@@ -214,6 +251,7 @@ fn insufficient_scope(scope: &'static str) -> Response {
 
 async fn get_words(State(app): State<AppState>, token: AccessToken) -> Response {
     if !token.has_scope("read") {
+        println!("Does not have suff scope");
         return insufficient_scope("read");
     }
     let saved_words = app.saved_words.lock().await;
@@ -266,9 +304,9 @@ async fn favorites(token: AccessToken) -> Response {
     });
 
     // The authorization server recorded who approved this token.
-    let response = match token.record["user"].as_str() {
-        Some("alice") => json!({ "user": "Alice", "favorites": alice_favorites }),
-        Some("bob") => json!({ "user": "Bob", "favorites": bob_favorites }),
+    let response = match token.record.claims.sub.as_deref() {
+        Some("9XE3-JI34-00132A") => json!({ "user": "Alice", "favorites": alice_favorites }),
+        Some("1ZT5-OE63-57383B") => json!({ "user": "Bob", "favorites": bob_favorites }),
         _ => json!({ "user": "Unknown", "favorites": { "movies": [], "foods": [], "music": [] } }),
     };
     Json(response).into_response()

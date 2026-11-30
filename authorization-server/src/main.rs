@@ -10,7 +10,7 @@ use std::{
     collections::HashMap,
     net::{Ipv4Addr, Ipv6Addr},
     sync::{Arc, LazyLock},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
@@ -28,8 +28,8 @@ use axum::{
     routing::{get, post},
 };
 use oauth_common::{
-    Db, build_url, build_url_with_fragment, context, decode_client_credentials, param,
-    pkce_challenge, random_string, render,
+    Audience, Db, JwtClaims, JwtHeader, JwtToken, build_url, build_url_with_fragment, context,
+    decode_client_credentials, param, pkce_challenge, random_string, render,
 };
 use serde::Serialize;
 use serde_json::json;
@@ -270,8 +270,8 @@ struct CodeInfo {
     request: HashMap<String, String>,
     /// The scopes the user approved.
     scope: Vec<String>,
-    /// Who approved it (their `preferred_username`).
-    user: String,
+    /// Who approved it: their `sub`, the id that goes into the tokens.
+    sub: String,
     /// The grant that the tokens from this code belong to.
     grant_id: String,
     issued_at: Instant,
@@ -290,31 +290,68 @@ struct Grant<'a> {
     id: String,
     client: &'a Client,
     scope: Vec<String>,
-    user: Option<String>,
+    sub: Option<String>,
 }
 
 impl<'a> Grant<'a> {
-    fn new(client: &'a Client, scope: Vec<String>, user: Option<String>) -> Self {
+    fn new(client: &'a Client, scope: Vec<String>, sub: Option<String>) -> Self {
         Grant {
             id: random_string(32),
             client,
             scope,
-            user,
+            sub,
         }
     }
 
     /// Creates an access token and saves it for the protected resource.
     fn issue_access_token(&self, db: &Db) -> String {
-        let access_token = random_string(32);
+        // With no user (client credentials), the token is about the client.
+        let sub = self
+            .sub
+            .clone()
+            .unwrap_or_else(|| self.client.client_id.clone());
+        let iat: u64 = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        // Kept apart because the database record below needs it too.
+        let jti = random_string(32);
+        let header: JwtHeader = JwtHeader {
+            alg: String::from("none"),
+            typ: Some(String::from("at+jwt")),
+            kid: None,
+        };
+        let claims: JwtClaims = JwtClaims {
+            iss: Some(String::from("http://localhost:9001/")),
+            aud: Some(Audience::Single(String::from("http://localhost:9002/"))),
+            sub: Some(sub),
+            scope: Some(self.scope.join(" ")),
+            exp: Some(iat + 300),
+            iat: Some(iat),
+            nbf: None,
+            jti: jti.clone(),
+            client_id: Some(self.client.client_id.clone()),
+            extra: HashMap::new(),
+        };
+        let access_token = JwtToken {
+            header,
+            claims,
+            signature: vec![],
+        }
+        .encode()
+        .unwrap();
+        // R3: the resource no longer reads this. The record keeps the token
+        // findable by `jti` for revocation (11-4) and introspection (11-5),
+        // and `grant_id` lets revoke_grant still reach it.
         db.insert(json!({
-            "access_token": access_token,
+            "jti": jti,
             "client_id": self.client.client_id,
             "scope": self.scope,
-            "user": self.user,
+            "user": self.sub,
             "grant_id": self.id,
         }));
         println!(
-            "Issuing access token {access_token} with scope {}",
+            "Issuing access token {jti} with scope {}",
             self.scope.join(" ")
         );
         access_token
@@ -327,7 +364,7 @@ impl<'a> Grant<'a> {
             "refresh_token": refresh_token,
             "client_id": self.client.client_id,
             "scope": self.scope,
-            "user": self.user,
+            "user": self.sub,
             "grant_id": self.id,
         }));
         println!("Issuing refresh token {refresh_token}");
@@ -617,7 +654,7 @@ async fn approve(
             let info = CodeInfo {
                 request: query,
                 scope,
-                user: user.preferred_username.clone(),
+                sub: user.sub.clone(),
                 grant_id: random_string(32),
                 issued_at: Instant::now(),
                 used: false,
@@ -628,7 +665,7 @@ async fn approve(
         Some(ResponseType::Token) => {
             // The implicit grant: the token goes straight back to the browser,
             // and never with a refresh token (RFC 6749 §4.2.2).
-            let grant = Grant::new(client, scope, Some(user.preferred_username.clone()));
+            let grant = Grant::new(client, scope, Some(user.sub.clone()));
             let access_token = grant.issue_access_token(&app.db);
             let scope = grant.scope.join(" ");
             redirect_back(
@@ -788,7 +825,7 @@ async fn authorization_code_grant(
             id: code.grant_id.clone(),
             client,
             scope: code.scope.clone(),
-            user: Some(code.user.clone()),
+            sub: Some(code.sub.clone()),
         }
     };
 
@@ -855,7 +892,7 @@ fn refresh_token_grant(
         id: token["grant_id"].as_str().unwrap_or_default().to_string(),
         client,
         scope: serde_json::from_value(token["scope"].clone()).unwrap_or_default(),
-        user: token["user"].as_str().map(String::from),
+        sub: token["user"].as_str().map(String::from),
     };
     let access_token = grant.issue_access_token(&app.db);
     println!("for refresh token {refresh_token}");
@@ -932,7 +969,7 @@ async fn password_grant(
         return json_error(StatusCode::BAD_REQUEST, "invalid_grant");
     };
 
-    let grant = Grant::new(client, scope, Some(user.preferred_username.clone()));
+    let grant = Grant::new(client, scope, Some(user.sub.clone()));
     let access_token = grant.issue_access_token(&app.db);
     let refresh_token = client
         .allows_grant("refresh_token")
