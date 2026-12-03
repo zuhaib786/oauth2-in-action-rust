@@ -14,4 +14,6 @@ jsonwebtoken.workspace = true
 url.workspace = true
 argon2.workspace = true
 tower-http = { workspace = true, features = ["set-header"] }
-
+rsa.workspace = true
+base64.workspace = true
+sha2.workspace = true

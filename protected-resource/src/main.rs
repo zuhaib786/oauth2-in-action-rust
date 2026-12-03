@@ -8,7 +8,7 @@
 use std::{
     collections::HashMap,
     sync::Arc,
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use axum::{
@@ -24,7 +24,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use jsonwebtoken::{Algorithm, DecodingKey, Validation};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
 use oauth_common::{context, param, parse_form, render};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -42,11 +42,12 @@ const ISSUER: &str = "http://localhost:9001/";
 const AUDIENCE: &str = "http://localhost:9002/";
 /// How far apart our clock and the authorization server's may be.
 const CLOCK_SKEW: u64 = 30;
-/// Checks access token signatures (HS256). The authorization server signs with it.
-const SHARED_TOKEN_SECRET: &[u8] = b"shared OAuth token secret! (32 bytes or more)";
+const JWKS_URI: &str = "http://localhost:9001/jwks";
 
 /// The only origin whose pages may call these APIs from a browser.
 const CLIENT_ORIGIN: &str = "http://localhost:9000";
+
+const MIN_FETCH_INTERVAL: Duration = Duration::from_secs(10);
 
 /// CORS for the client app's origin and nobody else. `list` (unlike `exact`)
 /// leaves the header out entirely when the origin doesn't match.
@@ -60,10 +61,56 @@ fn cors() -> CorsLayer {
         .max_age(Duration::from_secs(600))
 }
 
+/// The authorization server's public keys, fetched from `JWKS_URI` when a
+/// token names a `kid` we don't have.
+struct JwkCache {
+    /// `None` until the first fetch succeeds.
+    set: Option<JwkSet>,
+    /// When the last fetch started, whether or not it worked. Limits refetches.
+    time: Option<Instant>,
+}
+
+impl JwkCache {
+    /// The key with this `kid`, if the cached set has one.
+    fn key(&self, kid: &str) -> Option<DecodingKey> {
+        let jwk = self.set.as_ref()?.find(kid)?;
+        DecodingKey::from_jwk(jwk).ok()
+    }
+}
+
+/// The key a token's `kid` names (R3). A `kid` we already have never causes a
+/// fetch. An unknown one refetches the set, at most once per
+/// `MIN_FETCH_INTERVAL`, so tokens with made-up `kid`s can't make us hammer
+/// the authorization server.
+async fn signing_key(jwk_cache: &Mutex<JwkCache>, kid: &str) -> Option<DecodingKey> {
+    let mut cache = jwk_cache.lock().await;
+    if let Some(key) = cache.key(kid) {
+        return Some(key);
+    }
+    if cache
+        .time
+        .is_some_and(|fetched| fetched.elapsed() < MIN_FETCH_INTERVAL)
+    {
+        println!("Unknown kid {kid}; fetched the JWK Set too recently to try again");
+        return None;
+    }
+    // The lock stays held during the fetch (fine for tokio's Mutex). Requests
+    // that arrive meanwhile wait, then find the new keys, instead of being
+    // refused as "too recent". The cost: every token check waits too, so the
+    // fetch's timeout must stay short.
+    cache.time = Some(Instant::now());
+    match get_jwk_set().await {
+        Ok(set) => cache.set = Some(set),
+        Err(e) => eprintln!("Couldn't fetch the JWK Set: {e}"),
+    }
+    cache.key(kid)
+}
+
 #[derive(Clone)]
 struct AppState {
     /// The Words API's data (`var savedWords = []` in the JS).
     saved_words: Arc<Mutex<Vec<String>>>,
+    jwk_cache: Arc<Mutex<JwkCache>>,
 }
 
 // ---------------------------------------------------------------------------
@@ -109,7 +156,11 @@ impl IntoResponse for Refusal {
 
 /// Finds the access token in the `Authorization: Bearer` header or the form
 /// body (never the URL: RFC 6750 §2.3), then checks it. Returns its claims.
-fn get_access_token(headers: &HeaderMap, form: &HashMap<String, String>) -> Result<Value, Refusal> {
+async fn get_access_token(
+    headers: &HeaderMap,
+    form: &HashMap<String, String>,
+    jwk_cache: &Mutex<JwkCache>,
+) -> Result<Value, Refusal> {
     let from_header = headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
@@ -125,7 +176,7 @@ fn get_access_token(headers: &HeaderMap, form: &HashMap<String, String>) -> Resu
         (None, None) => return Err(Refusal::NoToken),
     };
 
-    let claims = check_jwt(&in_token);
+    let claims = check_jwt(&in_token, jwk_cache).await;
     match &claims {
         Some(claims) => println!("Accepted a token for {}", claims["sub"]),
         None => println!("Refused token {in_token}"),
@@ -134,24 +185,24 @@ fn get_access_token(headers: &HeaderMap, form: &HashMap<String, String>) -> Resu
 }
 
 /// Checks a signed JWT access token (RFC 9068 §4) and returns its claims.
-fn check_jwt(token: &str) -> Option<Map<String, Value>> {
-    let typ = jsonwebtoken::decode_header(token)
-        .ok()?
-        .typ?
-        .to_ascii_lowercase();
+async fn check_jwt(token: &str, jwk_cache: &Mutex<JwkCache>) -> Option<Map<String, Value>> {
+    let header = jsonwebtoken::decode_header(token).ok()?;
+    let typ = header.typ?.clone().to_lowercase();
     if typ != "at+jwt" && typ != "application/at+jwt" {
         return None;
     }
+    // `kid` is case-sensitive (RFC 7515 §4.1.4), so it's compared exactly.
+    let kid = header.kid?;
+    let key = signing_key(jwk_cache, &kid).await?;
 
-    // HS256 and nothing else, whatever the header asks for (RFC 8725 §3.1)
-    let mut validation = Validation::new(Algorithm::HS256);
+    // RS256 and nothing else, whatever the header asks for (RFC 8725 §3.1)
+    let mut validation = Validation::new(Algorithm::RS256);
     validation.set_issuer(&[ISSUER]);
     validation.set_audience(&[AUDIENCE]);
     validation.set_required_spec_claims(&["exp", "iss", "aud"]);
     validation.validate_nbf = true;
     validation.leeway = CLOCK_SKEW;
 
-    let key = DecodingKey::from_secret(SHARED_TOKEN_SECRET);
     match jsonwebtoken::decode::<Map<String, Value>>(token, &key, &validation) {
         Ok(token) => Some(token.claims),
         Err(e) => {
@@ -198,11 +249,23 @@ impl AccessToken {
     }
 }
 
+async fn get_jwk_set() -> Result<JwkSet, reqwest::Error> {
+    reqwest::Client::new()
+        .get(JWKS_URI)
+        // Short: every token check waits while a fetch runs (see `signing_key`).
+        .timeout(Duration::from_secs(3))
+        .send()
+        .await?
+        .error_for_status()?
+        .json()
+        .await
+}
+
 /// This is the code that runs when a handler asks for an `AccessToken`.
 impl FromRequest<AppState> for AccessToken {
     type Rejection = Refusal;
 
-    async fn from_request(req: Request, _state: &AppState) -> Result<Self, Self::Rejection> {
+    async fn from_request(req: Request, state: &AppState) -> Result<Self, Self::Rejection> {
         let (parts, body) = req.into_parts();
         let form = if has_form_body(&parts.method, &parts.headers) {
             let body = axum::body::to_bytes(body, 64 * 1024)
@@ -212,8 +275,7 @@ impl FromRequest<AppState> for AccessToken {
         } else {
             HashMap::new()
         };
-
-        let claims = get_access_token(&parts.headers, &form)?;
+        let claims = get_access_token(&parts.headers, &form, &state.jwk_cache).await?;
         Ok(AccessToken { claims, form })
     }
 }
@@ -337,6 +399,10 @@ async fn main() {
 
     let state = AppState {
         saved_words: Arc::default(),
+        jwk_cache: Arc::new(Mutex::new(JwkCache {
+            set: None,
+            time: None,
+        })),
     };
 
     let app = Router::new()

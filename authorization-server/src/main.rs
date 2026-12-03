@@ -27,13 +27,20 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
 use jsonwebtoken::{Algorithm, EncodingKey, Header};
 use oauth_common::{
     Db, build_url, build_url_with_fragment, context, decode_client_credentials, param,
     pkce_challenge, random_string, render,
 };
+use rsa::{
+    PrivateKey,
+    pkcs8::DecodePrivateKey,
+    sha2::{Digest, Sha256},
+    traits::PublicKeyParts,
+};
 use serde::Serialize;
-use serde_json::json;
+use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tower_http::set_header::SetResponseHeaderLayer;
 use url::{Host, Url};
@@ -49,8 +56,8 @@ const PROTECTED_RESOURCE: &str = "http://localhost:9002/";
 /// Seconds an access token stays good. Short, because a self-contained token
 /// can't be called back once it's out.
 const ACCESS_TOKEN_LIFETIME: u64 = 300;
-/// Signs access tokens (HS256). The protected resource holds the same secret.
-const SHARED_TOKEN_SECRET: &[u8] = b"shared OAuth token secret! (32 bytes or more)";
+
+const KEY_PATH: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/keys/signing-key.pem");
 
 // ---------------------------------------------------------------------------
 // Registered clients
@@ -67,6 +74,19 @@ struct Client {
     scope: String,
     /// The grant types this client may use (RFC 7591 §2).
     grant_types: Vec<String>,
+}
+
+/// What the server signs access tokens with. Loaded once, before the server
+/// listens, and shared behind an `Arc`: no `Clone`, so the private key can't
+/// be copied by accident.
+struct SigningKey {
+    /// The key's RFC 7638 thumbprint. Goes in each token's header so the
+    /// protected resource knows which key from `/jwks` to check it with.
+    kid: String,
+    /// The private key, in the form `jsonwebtoken` signs with.
+    encoding_key: EncodingKey,
+    /// The public half as a JWK, served by `/jwks`.
+    jwk: Value,
 }
 
 impl Client {
@@ -302,15 +322,22 @@ struct Grant<'a> {
     client: &'a Client,
     scope: Vec<String>,
     user: Option<String>,
+    signing_key: &'a SigningKey,
 }
 
 impl<'a> Grant<'a> {
-    fn new(client: &'a Client, scope: Vec<String>, user: Option<String>) -> Self {
+    fn new(
+        client: &'a Client,
+        scope: Vec<String>,
+        user: Option<String>,
+        signing_key: &'a SigningKey,
+    ) -> Self {
         Grant {
             id: random_string(32),
             client,
             scope,
             user,
+            signing_key,
         }
     }
 
@@ -338,14 +365,11 @@ impl<'a> Grant<'a> {
             "exp": iat + ACCESS_TOKEN_LIFETIME,
             "jti": jti,
         });
-        let mut header = Header::new(Algorithm::HS256);
+        let mut header = Header::new(Algorithm::RS256);
         header.typ = Some("at+jwt".into());
-        let access_token = jsonwebtoken::encode(
-            &header,
-            &claims,
-            &EncodingKey::from_secret(SHARED_TOKEN_SECRET),
-        )
-        .expect("signing with HS256 doesn't fail");
+        header.kid = Some(self.signing_key.kid.clone());
+        let access_token = jsonwebtoken::encode(&header, &claims, &self.signing_key.encoding_key)
+            .expect("signing with HS256 doesn't fail");
         db.insert(json!({
             "jti": jti,
             "client_id": self.client.client_id,
@@ -430,6 +454,7 @@ struct AppState {
     inner: Arc<Mutex<ServerState>>,
     /// Issued tokens. The protected resource reads the same file.
     db: Db,
+    signing_key: Arc<SigningKey>,
 }
 
 // ---------------------------------------------------------------------------
@@ -541,6 +566,12 @@ async fn index() -> Response {
             },
         },
     )
+}
+
+/// `GET /jwks`: our public signing keys as a JWK Set (RFC 7517 §5), so the
+/// protected resource can check token signatures without holding a secret.
+async fn signing_keys(State(app): State<AppState>) -> Json<Value> {
+    Json(json!({ "keys": [&app.signing_key.jwk] }))
 }
 
 /// The authorization endpoint. The client sends the user's browser here.
@@ -675,7 +706,12 @@ async fn approve(
         Some(ResponseType::Token) => {
             // The implicit grant: the token goes straight back to the browser,
             // and never with a refresh token (RFC 6749 §4.2.2).
-            let grant = Grant::new(client, scope, Some(user.preferred_username.clone()));
+            let grant = Grant::new(
+                client,
+                scope,
+                Some(user.preferred_username.clone()),
+                &app.signing_key,
+            );
             let access_token = grant.issue_access_token(&app.db);
             let scope = grant.scope.join(" ");
             redirect_back(
@@ -836,6 +872,7 @@ async fn authorization_code_grant(
             client,
             scope: code.scope.clone(),
             user: Some(code.user.clone()),
+            signing_key: &app.signing_key,
         }
     };
 
@@ -903,6 +940,7 @@ fn refresh_token_grant(
         client,
         scope: serde_json::from_value(token["scope"].clone()).unwrap_or_default(),
         user: token["user"].as_str().map(String::from),
+        signing_key: &app.signing_key,
     };
     let access_token = grant.issue_access_token(&app.db);
     println!("for refresh token {refresh_token}");
@@ -934,7 +972,7 @@ fn client_credentials_grant(
     };
 
     // No refresh token: the client can just ask again (RFC 6749 §4.4.3).
-    let grant = Grant::new(client, scope, None);
+    let grant = Grant::new(client, scope, None, &app.signing_key);
     let access_token = grant.issue_access_token(&app.db);
     token_response(&access_token, None, &grant.scope)
 }
@@ -979,7 +1017,12 @@ async fn password_grant(
         return json_error(StatusCode::BAD_REQUEST, "invalid_grant");
     };
 
-    let grant = Grant::new(client, scope, Some(user.preferred_username.clone()));
+    let grant = Grant::new(
+        client,
+        scope,
+        Some(user.preferred_username.clone()),
+        &app.signing_key,
+    );
     let access_token = grant.issue_access_token(&app.db);
     let refresh_token = client
         .allows_grant("refresh_token")
@@ -992,10 +1035,32 @@ fn set_header(name: HeaderName, value: &'static str) -> SetResponseHeaderLayer<H
     SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value))
 }
 
+/// Reads the RSA signing key and derives what the server keeps: the
+/// `EncodingKey` and the public JWK. The PEM text and the parsed `rsa` key are
+/// dropped when this returns, instead of living as long as `main`.
+fn load_signing_key() -> SigningKey {
+    let pem = std::fs::read_to_string(KEY_PATH).expect("read the signing key");
+    let encoding_key = EncodingKey::from_rsa_pem(pem.as_bytes()).expect("PEM for jsonwebtoken");
+    let rsa_key = PrivateKey::from_pkcs8_pem(&pem).expect("PKCS#8 PEM");
+    // base64url of the big-endian bytes, without leading zeros (RFC 7518 §6.3.1).
+    let n = URL_SAFE_NO_PAD.encode(rsa_key.n().to_be_bytes_trimmed_vartime());
+    let e = URL_SAFE_NO_PAD.encode(rsa_key.e().to_be_bytes_trimmed_vartime());
+    // RFC 7638 thumbprint: the required members only, sorted, no whitespace.
+    // Written out by hand so it doesn't depend on serde_json's map ordering.
+    let thumbprint_input = format!(r#"{{"e":"{e}","kty":"RSA","n":"{n}"}}"#);
+    let kid = URL_SAFE_NO_PAD.encode(Sha256::digest(thumbprint_input));
+    let jwk = json!({ "kty": "RSA", "kid": kid, "use": "sig", "alg": "RS256", "n": n, "e": e });
+    SigningKey {
+        kid,
+        encoding_key,
+        jwk,
+    }
+}
+
 #[tokio::main]
 async fn main() {
     oauth_common::set_views_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/templates"));
-
+    let signing_key = Arc::new(load_signing_key());
     let db = Db::shared();
     // clear the database on startup
     db.clear();
@@ -1003,6 +1068,7 @@ async fn main() {
     let state = AppState {
         inner: Arc::default(),
         db,
+        signing_key,
     };
 
     // A token response is a credential: no cache may keep it (RFC 6749 §5.1).
@@ -1015,6 +1081,7 @@ async fn main() {
         .route("/", get(index))
         .route("/authorize", get(authorize))
         .route("/approve", post(approve))
+        .route("/jwks", get(signing_keys))
         .merge(token_endpoint)
         // No other site may frame our pages and trick the user into clicking (RFC 6749 §10.13).
         .layer(set_header(X_FRAME_OPTIONS, "DENY"))
