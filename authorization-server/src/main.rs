@@ -27,7 +27,7 @@ use axum::{
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use jsonwebtoken::{Algorithm, EncodingKey, Header, encode};
 use oauth_common::{
     Db, build_url, build_url_with_fragment, context, decode_client_credentials, param,
     pkce_challenge, random_string, render,
@@ -49,6 +49,9 @@ const PROTECTED_RESOURCE: &str = "http://localhost:9002/";
 /// Seconds an access token stays good. Short, because a self-contained token
 /// can't be called back once it's out.
 const ACCESS_TOKEN_LIFETIME: u64 = 300;
+/// The HS256 key, shared with the protected resource. RFC 7518 §3.2 wants at
+/// least 256 bits; a real deployment loads it from a secret store, not the source.
+const TOKEN_SECRET: &[u8] = b"shared OAuth token secret! (32 bytes or more)";
 
 // ---------------------------------------------------------------------------
 // Registered clients
@@ -336,7 +339,7 @@ impl<'a> Grant<'a> {
             "exp": iat + ACCESS_TOKEN_LIFETIME,
             "jti": jti,
         });
-        let access_token = unsigned_jwt(&json!({ "alg": "none", "typ": "at+jwt" }), &claims);
+        let access_token = signed_jwt(&claims);
         db.insert(json!({
             "jti": jti,
             "client_id": self.client.client_id,
@@ -373,13 +376,15 @@ fn now_secs() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-/// `BASE64URL(header) "." BASE64URL(claims) "."`: a JWT with no signature.
-fn unsigned_jwt(header: &Value, claims: &Value) -> String {
-    format!(
-        "{}.{}.",
-        URL_SAFE_NO_PAD.encode(header.to_string()),
-        URL_SAFE_NO_PAD.encode(claims.to_string())
-    )
+/// `BASE64URL(header) "." BASE64URL(claims) "." BASE64URL(HMAC-SHA256)`,
+/// with the header `{"typ":"at+jwt","alg":"HS256"}`.
+fn signed_jwt(claims: &Value) -> String {
+    let header = Header {
+        typ: Some("at+jwt".to_owned()),
+        ..Header::new(Algorithm::HS256)
+    };
+    encode(&header, claims, &EncodingKey::from_secret(TOKEN_SECRET))
+        .expect("an HMAC key and a JSON value always encode")
 }
 
 /// Deletes every token issued under a grant.

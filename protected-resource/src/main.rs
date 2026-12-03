@@ -7,7 +7,7 @@
 
 use std::{
     collections::HashMap,
-    sync::Arc,
+    sync::{Arc, LazyLock},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -24,7 +24,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use jsonwebtoken::{Algorithm, DecodingKey, Validation, decode};
 use oauth_common::{context, param, parse_form, render};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
@@ -32,6 +32,16 @@ use tower_http::{
     cors::{AllowOrigin, CorsLayer},
     set_header::SetResponseHeaderLayer,
 };
+
+static VALIDATION: LazyLock<Validation> = LazyLock::new(|| {
+    let mut v = Validation::new(Algorithm::HS256);
+    v.validate_nbf = true;
+    v.leeway = CLOCK_SKEW;
+    v.set_issuer(&[ISSUER]);
+    v.set_audience(&[AUDIENCE]);
+    v.set_required_spec_claims(&["exp", "iss", "aud"]);
+    v
+});
 
 /// Named in every `WWW-Authenticate` challenge.
 const REALM: &str = "localhost:9002";
@@ -41,10 +51,15 @@ const ISSUER: &str = "http://localhost:9001/";
 /// Who we are, as tokens name us in `aud`.
 const AUDIENCE: &str = "http://localhost:9002/";
 /// How far apart our clock and the authorization server's may be.
-const CLOCK_SKEW: u64 = 30;
+/// R4 allows up to 60 seconds.
+const CLOCK_SKEW: u64 = 60;
 
 /// The only origin whose pages may call these APIs from a browser.
 const CLIENT_ORIGIN: &str = "http://localhost:9000";
+
+/// The HS256 key. It must match the authorization server's, and whoever
+/// holds it can mint tokens we accept (R5): 11-3 moves to public keys.
+const TOKEN_SECRET: &[u8] = b"shared OAuth token secret! (32 bytes or more)";
 
 /// CORS for the client app's origin and nobody else. `list` (unlike `exact`)
 /// leaves the header out entirely when the origin doesn't match.
@@ -131,52 +146,15 @@ fn get_access_token(headers: &HeaderMap, form: &HashMap<String, String>) -> Resu
     claims.map(Value::Object).ok_or(Refusal::InvalidToken)
 }
 
-/// Decodes one part of a JWT: base64url, then a JSON object.
-fn decode_part(part: &str) -> Option<Map<String, Value>> {
-    let bytes = URL_SAFE_NO_PAD.decode(part).ok()?;
-    match serde_json::from_slice(&bytes).ok()? {
-        Value::Object(object) => Some(object),
-        _ => None,
-    }
-}
-
-/// Checks an unsigned JWT access token (RFC 9068 §4) and returns its claims.
+/// Checks an HS256-signed JWT access token (RFC 9068 §4) and returns its claims.
 fn check_jwt(token: &str) -> Option<Map<String, Value>> {
-    let parts: Vec<&str> = token.split('.').collect();
-    let [header, claims, signature] = parts[..] else {
-        return None;
-    };
-    let header = decode_part(header)?;
-    let claims = decode_part(claims)?;
-
-    // "none" is all we can check, so it's all we take: for now.
-    if header.get("alg")? != "none" || !signature.is_empty() {
-        return None;
-    }
-    let typ = header.get("typ")?.as_str()?.to_ascii_lowercase();
-    if typ != "at+jwt" && typ != "application/at+jwt" {
-        return None;
-    }
-
-    let now = now_secs();
-    let for_us = match claims.get("aud")? {
-        Value::String(aud) => aud == AUDIENCE,
-        Value::Array(auds) => auds.iter().any(|aud| aud == AUDIENCE),
-        _ => false,
-    };
-    let unexpired = claims.get("exp")?.as_u64()? + CLOCK_SKEW > now;
-    let started = claims
-        .get("nbf")
-        .is_none_or(|nbf| nbf.as_u64().is_some_and(|nbf| nbf <= now + CLOCK_SKEW));
-    let valid = claims.get("iss")? == ISSUER && for_us && unexpired && started;
-    valid.then_some(claims)
-}
-
-/// Seconds since 1970, the unit of `exp` and `nbf`.
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
+    let data =
+        decode::<Map<String, Value>>(token, &DecodingKey::from_secret(TOKEN_SECRET), &VALIDATION)
+            .ok()?;
+    let typ_ok = data.header.typ.as_deref().is_some_and(|typ| {
+        typ.eq_ignore_ascii_case("at+jwt") || typ.eq_ignore_ascii_case("application/at+jwt")
+    });
+    typ_ok.then_some(data.claims)
 }
 
 /// Is this body a form we may look for a token in? (RFC 6750 §2.2)
