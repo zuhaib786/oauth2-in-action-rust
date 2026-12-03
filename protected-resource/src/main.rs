@@ -25,7 +25,7 @@ use axum::{
     routing::{get, post},
 };
 use jsonwebtoken::{Algorithm, DecodingKey, Validation, jwk::JwkSet};
-use oauth_common::{context, param, parse_form, render};
+use oauth_common::{context, encode_client_credentials, param, parse_form, render};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 use tower_http::{
@@ -35,6 +35,18 @@ use tower_http::{
 
 /// Named in every `WWW-Authenticate` challenge.
 const REALM: &str = "localhost:9002";
+
+/// Where we ask the authorization server whether a token is still active.
+const INTROSPECT_URI: &str = "http://localhost:9001/introspect";
+/// Who we are to the authorization server when we introspect (R5).
+const INTROSPECT_RESOURCE_ID: &str = "protected-resource-1";
+/// Proves `INTROSPECT_RESOURCE_ID`. A real deployment loads it from a secret
+/// store, not the source.
+const INTROSPECT_RESOURCE_SECRET: &str = "protected-resource-secret-1";
+/// The longest we wait for the authorization server. Every token check waits
+/// on it (introspection, and a JWK Set fetch holds the keys lock), so a hung
+/// server mustn't hang us.
+const AS_TIMEOUT: Duration = Duration::from_secs(3);
 
 /// The only issuer whose tokens we take.
 const ISSUER: &str = "http://localhost:9001/";
@@ -109,6 +121,22 @@ impl AppState {
             .json()
             .await
     }
+
+    /// The authorization server's answer about `token` (RFC 7662), sent as
+    /// HTTP Basic with the id and secret form-encoded first (RFC 6749 §2.3.1).
+    async fn introspect(&self, token: &str) -> reqwest::Result<Map<String, Value>> {
+        let credentials =
+            encode_client_credentials(INTROSPECT_RESOURCE_ID, INTROSPECT_RESOURCE_SECRET);
+        self.http
+            .post(INTROSPECT_URI)
+            .header(AUTHORIZATION, format!("Basic {credentials}"))
+            .form(&[("token", token)])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -174,12 +202,32 @@ async fn get_access_token(
         (None, None) => return Err(Refusal::NoToken),
     };
 
-    let claims = check_jwt(app, &in_token).await;
+    let claims = check_token(app, &in_token).await;
     match &claims {
         Some(claims) => println!("Accepted a token for {}", claims["sub"]),
         None => println!("Refused token {in_token}"),
     }
     claims.map(Value::Object).ok_or(Refusal::InvalidToken)
+}
+
+/// Checks an access token and returns its claims, as the authorization server
+/// reports them. Two checks, in this order:
+///
+/// 1. Locally, as in 11-3 (`check_jwt`). It costs no round trip, so forged,
+///    expired and garbage tokens never reach the authorization server.
+///    Without it, anyone spraying junk tokens at us would make us spray it.
+/// 2. Introspection (R5), the only check that sees revocation. Its answer is
+///    the authority, so the claims come from it. Only an explicit
+///    `"active": true` counts: a malformed answer, or none at all, refuses
+///    the token. Never fail open.
+async fn check_token(app: &AppState, token: &str) -> Option<Map<String, Value>> {
+    check_jwt(app, token).await?;
+    let answer = app
+        .introspect(token)
+        .await
+        .inspect_err(|e| println!("Couldn't introspect a token at {INTROSPECT_URI}: {e}"))
+        .ok()?;
+    (answer.get("active") == Some(&Value::Bool(true))).then_some(answer)
 }
 
 /// Checks a signed JWT access token (RFC 9068 §4) and returns its claims.
@@ -388,7 +436,10 @@ async fn main() {
     let state = AppState {
         saved_words: Arc::default(),
         keys: Arc::default(),
-        http: reqwest::Client::new(),
+        http: reqwest::Client::builder()
+            .timeout(AS_TIMEOUT)
+            .build()
+            .expect("a plain HTTP client always builds"),
     };
 
     let app = Router::new()

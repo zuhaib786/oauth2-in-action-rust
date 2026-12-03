@@ -42,6 +42,7 @@ dependencies = [
  "oauth-common",
  "serde",
  "serde_json",
+ "subtle",
  "tokio",
  "tower-http",
  "url",

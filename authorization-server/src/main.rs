@@ -16,24 +16,26 @@ use std::{
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::{
     Form, Json, Router,
-    extract::{Query, State},
+    extract::{FromRequestParts, Query, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, StatusCode,
         header::{
-            CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA, REFERRER_POLICY,
-            X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+            AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA,
+            REFERRER_POLICY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
         },
+        request::Parts,
     },
     response::{IntoResponse, Redirect, Response},
     routing::{get, post},
 };
-use jsonwebtoken::{Algorithm, EncodingKey, Header};
+use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header, Validation, jwk::JwkSet};
 use oauth_common::{
     Db, build_url, build_url_with_fragment, context, decode_client_credentials, param,
     pkce_challenge, random_string, render,
 };
 use serde::Serialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
+use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 use tower_http::set_header::SetResponseHeaderLayer;
 use url::{Host, Url};
@@ -69,6 +71,31 @@ static SIGNING_KEY_ID: LazyLock<String> = LazyLock::new(|| {
         .expect("keys/jwks.json has a kid")
         .to_string()
 });
+
+/// Checks our own tokens' signatures, for introspection: the public key from
+/// our JWK Set.
+static DECODING_KEY: LazyLock<DecodingKey> = LazyLock::new(|| {
+    let jwks: JwkSet = serde_json::from_str(JWKS).expect("keys/jwks.json is a JWK Set");
+    let jwk = jwks
+        .find(&SIGNING_KEY_ID)
+        .expect("keys/jwks.json has the signing key");
+    DecodingKey::from_jwk(jwk).expect("the signing key's public half")
+});
+
+// ---------------------------------------------------------------------------
+// Registered protected resources
+// ---------------------------------------------------------------------------
+
+/// A protected resource that may call `/introspect`. Kept apart from clients,
+/// so a client's credentials never get anyone into introspection. No `Debug`
+/// or `Serialize`, so the secret can't end up in a log line or a response.
+struct ProtectedResource {
+    resource_id: String,
+    resource_secret: String,
+    /// The `aud` of the tokens meant for this resource. It only hears about
+    /// those (R4).
+    aud: String,
+}
 
 // ---------------------------------------------------------------------------
 // Registered clients
@@ -163,6 +190,21 @@ static CLIENTS: LazyLock<Vec<Client>> = LazyLock::new(|| {
             redirect_uris: vec![],
             scope: "foo bar read write".into(),
             grant_types: vec!["password".into(), "refresh_token".into()],
+        },
+    ]
+});
+
+static PROTECTED_RESOURCES: LazyLock<Vec<ProtectedResource>> = LazyLock::new(|| {
+    vec![
+        ProtectedResource {
+            resource_id: "protected-resource-1".into(),
+            resource_secret: "protected-resource-secret-1".into(),
+            aud: PROTECTED_RESOURCE.into(),
+        },
+        ProtectedResource {
+            resource_id: "protected-resource-2".into(),
+            resource_secret: "protected-resource-secret-2".into(),
+            aud: "http://localhost:9003/".into(),
         },
     ]
 });
@@ -1002,6 +1044,100 @@ async fn password_grant(
     token_response(&access_token, refresh_token.as_deref(), &grant.scope)
 }
 
+// ---------------------------------------------------------------------------
+// Token introspection (RFC 7662)
+// ---------------------------------------------------------------------------
+
+/// A protected resource that proved who it is with HTTP Basic (R1).
+///
+/// Putting this in a handler's arguments makes the endpoint resource-only,
+/// like `AccessToken` on the resource side: axum runs it before the handler
+/// and answers 401 itself if it fails. It looks only in `PROTECTED_RESOURCES`,
+/// so a client's credentials never pass, and only at the `Authorization`
+/// header, so credentials in the form body don't count.
+struct AuthenticatedResource(&'static ProtectedResource);
+
+impl<S: Send + Sync> FromRequestParts<S> for AuthenticatedResource {
+    type Rejection = Response;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let resource = parts
+            .headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .and_then(decode_client_credentials)
+            .and_then(|(id, secret)| {
+                PROTECTED_RESOURCES
+                    .iter()
+                    .find(|resource| resource.resource_id == id)
+                    // In constant time, so response timing doesn't reveal
+                    // how much of a guessed secret was right.
+                    .filter(|resource| {
+                        bool::from(resource.resource_secret.as_bytes().ct_eq(secret.as_bytes()))
+                    })
+            });
+        let Some(resource) = resource else {
+            println!("Refused introspection: not a protected resource's credentials");
+            // RFC 6749 §5.2: 401, with a challenge naming the scheme to use.
+            let challenge = [(WWW_AUTHENTICATE, r#"Basic realm="localhost:9001""#)];
+            let error = Json(json!({ "error": "invalid_client" }));
+            return Err((StatusCode::UNAUTHORIZED, challenge, error).into_response());
+        };
+        Ok(AuthenticatedResource(resource))
+    }
+}
+
+/// `POST /introspect`: is this token active, and what is it good for? Asked
+/// by protected resources, which can't see revocation inside a JWT.
+async fn introspect(
+    State(app): State<AppState>,
+    AuthenticatedResource(resource): AuthenticatedResource,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let Some(body) = single_valued(pairs) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    // `token_type_hint` is ignored: it's only a hint (RFC 7662 §2.1), and only
+    // access tokens are looked up, since a resource never holds anything else.
+    match active_claims(&app.db, param(&body, "token"), resource) {
+        Some(mut claims) => {
+            println!(
+                "Introspection by {}: token {} is active",
+                resource.resource_id, claims["jti"]
+            );
+            claims.insert("active".into(), true.into());
+            Json(claims).into_response()
+        }
+        // One answer whatever the reason, so it tells a prober nothing (R2).
+        None => Json(json!({ "active": false })).into_response(),
+    }
+}
+
+/// The claims of `token` if it's active for `resource`: signed by us, an
+/// access token, unexpired, meant for this resource (R4), and with its record
+/// still in the database (R3). Revoking a grant deletes those records.
+fn active_claims(db: &Db, token: &str, resource: &ProtectedResource) -> Option<Map<String, Value>> {
+    let mut validation = Validation::new(Algorithm::RS256);
+    validation.set_issuer(&[ISSUER]);
+    validation.set_audience(&[&resource.aud]);
+    validation.set_required_spec_claims(&["exp", "iss", "aud"]);
+    validation.validate_nbf = true;
+    // We signed it with our own clock, so there's no skew to allow for.
+    validation.leeway = 0;
+    let decoded =
+        jsonwebtoken::decode::<Map<String, Value>>(token, &DECODING_KEY, &validation).ok()?;
+
+    // Only access tokens: 13-1's ID tokens will be signed with the same key.
+    let is_access_token = decoded
+        .header
+        .typ
+        .as_deref()
+        .is_some_and(|typ| typ.eq_ignore_ascii_case("at+jwt"));
+    let jti = decoded.claims.get("jti")?.as_str()?;
+    let recorded = db.find_one(|doc| doc["jti"] == jti).is_some();
+    (is_access_token && recorded).then_some(decoded.claims)
+}
+
 /// A layer that puts `name: value` on every response.
 fn set_header(name: HeaderName, value: &'static str) -> SetResponseHeaderLayer<HeaderValue> {
     SetResponseHeaderLayer::overriding(name, HeaderValue::from_static(value))
@@ -1021,8 +1157,10 @@ async fn main() {
     };
 
     // A token response is a credential: no cache may keep it (RFC 6749 §5.1).
+    // An introspection answer says what a live token can do, so the same goes.
     let token_endpoint = Router::new()
         .route("/token", post(token))
+        .route("/introspect", post(introspect))
         .layer(set_header(CACHE_CONTROL, "no-store"))
         .layer(set_header(PRAGMA, "no-cache"));
 
