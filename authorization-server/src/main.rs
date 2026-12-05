@@ -17,12 +17,12 @@ use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::{
     Form, Json, Router,
     body::Bytes,
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, StatusCode,
         header::{
-            CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA, REFERRER_POLICY,
-            WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+            AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA,
+            REFERRER_POLICY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
         },
     },
     response::{IntoResponse, Redirect, Response},
@@ -102,6 +102,31 @@ const PROTECTED_RESOURCES: &[ProtectedResource] = &[
     },
 ];
 
+fn invalid_register() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(WWW_AUTHENTICATE, r#"Bearer realm="example""#)],
+    )
+        .into_response()
+}
+
+fn validate_register(headers: &HeaderMap, client_id: &str) -> Result<Arc<Client>, Response> {
+    let token = headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token.trim());
+    match (get_client(client_id), token) {
+        (Some(client), Some(token))
+            if client.registration_access_token.as_deref() == Some(token) =>
+        {
+            Ok(client)
+        }
+        _ => Err(invalid_register()),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Registered clients
 // ---------------------------------------------------------------------------
@@ -139,6 +164,12 @@ struct Client {
     client_uri: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     logo_uri: Option<String>,
+    #[serde(skip)]
+    registration_access_token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    registration_client_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_id_issued_at: Option<u64>,
 }
 
 impl Client {
@@ -194,6 +225,9 @@ fn built_in_clients() -> Vec<Client> {
             client_name: None,
             client_uri: None,
             logo_uri: None,
+            registration_access_token: None,
+            registration_client_uri: None,
+            client_id_issued_at: None,
         },
         Client {
             client_id: "oauth-client-implicit".into(),
@@ -205,6 +239,9 @@ fn built_in_clients() -> Vec<Client> {
             client_name: None,
             client_uri: None,
             logo_uri: None,
+            registration_access_token: None,
+            registration_client_uri: None,
+            client_id_issued_at: None,
         },
         Client {
             client_id: "oauth-client-service".into(),
@@ -216,6 +253,9 @@ fn built_in_clients() -> Vec<Client> {
             client_name: None,
             client_uri: None,
             logo_uri: None,
+            registration_access_token: None,
+            registration_client_uri: None,
+            client_id_issued_at: None,
         },
         Client {
             client_id: "oauth-native-client".into(),
@@ -227,6 +267,9 @@ fn built_in_clients() -> Vec<Client> {
             client_name: None,
             client_uri: None,
             logo_uri: None,
+            registration_access_token: None,
+            registration_client_uri: None,
+            client_id_issued_at: None,
         },
         Client {
             client_id: "oauth-client-trusted".into(),
@@ -238,6 +281,9 @@ fn built_in_clients() -> Vec<Client> {
             client_name: None,
             client_uri: None,
             logo_uri: None,
+            registration_access_token: None,
+            registration_client_uri: None,
+            client_id_issued_at: None,
         },
     ]
 }
@@ -256,13 +302,6 @@ fn get_client(client_id: &str) -> Option<Arc<Client>> {
         .unwrap_or_else(PoisonError::into_inner)
         .get(client_id)
         .cloned()
-}
-
-fn add_client(client: Client) {
-    CLIENTS
-        .write()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(client.client_id.clone(), Arc::new(client));
 }
 
 /// What the client asks /authorize for.
@@ -1119,7 +1158,13 @@ struct ClientMetadata {
     client_uri: Option<String>,
     logo_uri: Option<String>,
 }
-
+#[derive(Deserialize)]
+struct UpdateRequest {
+    client_id: Option<String>,
+    client_secret: Option<String>,
+    #[serde(flatten)]
+    metadata: ClientMetadata,
+}
 /// 400 with a registration error (RFC 7591 §3.2.2).
 fn registration_error(error: &str, description: &str) -> Response {
     println!("Registration refused: {description}");
@@ -1144,16 +1189,32 @@ fn is_acceptable_redirect_uri(uri: &str) -> bool {
 fn is_web_url(uri: &str) -> bool {
     Url::parse(uri).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
 }
-
-/// `POST /register`: a client introduces itself.
-async fn register(body: Bytes) -> Response {
-    let Ok(metadata) = serde_json::from_slice::<ClientMetadata>(&body) else {
-        return registration_error(
-            "invalid_client_metadata",
-            "the body isn't client metadata in JSON",
-        );
+fn registration_answer(client: &Client) -> serde_json::Value {
+    let mut answer = serde_json::to_value(client).expect("a client serializes");
+    let response_types: &[&str] = if client.allows_grant("authorization_code") {
+        &["code"]
+    } else {
+        &[]
     };
+    answer["response_types"] = json!(response_types);
+    answer["client_id_issued_at"] = json!(client.client_id_issued_at);
+    if let Some(token) = &client.registration_access_token {
+        answer["registration_access_token"] = json!(token);
+    }
+    if let Some(secret) = &client.client_secret {
+        answer["client_secret"] = json!(secret);
+        answer["client_secret_expires_at"] = json!(0);
+    }
+    answer
+}
+fn add_client(client: Client) {
+    CLIENTS
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+        .insert(client.client_id.clone(), Arc::new(client));
+}
 
+fn client_from_metadata(metadata: ClientMetadata) -> Result<Client, Response> {
     let auth_method = metadata
         .token_endpoint_auth_method
         .unwrap_or(AuthMethod::Basic);
@@ -1164,16 +1225,16 @@ async fn register(body: Bytes) -> Response {
         .iter()
         .find(|g| !REGISTRABLE_GRANT_TYPES.contains(&g.as_str()))
     {
-        return registration_error(
+        return Err(registration_error(
             "invalid_client_metadata",
             &format!("grant type {bad} isn't available"),
-        );
+        ));
     }
     if auth_method == AuthMethod::Public && grant_types.iter().any(|g| g == "client_credentials") {
-        return registration_error(
+        return Err(registration_error(
             "invalid_client_metadata",
             "a public client can't use client_credentials",
-        );
+        ));
     }
 
     // "code" goes with authorization_code, and nothing else is supported
@@ -1190,27 +1251,27 @@ async fn register(body: Bytes) -> Response {
         .map(String::as_str)
         .eq(expected_response_types.iter().copied())
     {
-        return registration_error(
+        return Err(registration_error(
             "invalid_client_metadata",
             "response_types don't match grant_types",
-        );
+        ));
     }
 
     let redirect_uris = metadata.redirect_uris.unwrap_or_default();
     if uses_code && redirect_uris.is_empty() {
-        return registration_error(
+        return Err(registration_error(
             "invalid_redirect_uri",
             "the authorization_code grant needs a redirect URI",
-        );
+        ));
     }
     if let Some(bad) = redirect_uris
         .iter()
         .find(|uri| !is_acceptable_redirect_uri(uri))
     {
-        return registration_error(
+        return Err(registration_error(
             "invalid_redirect_uri",
             &format!("{bad} isn't an acceptable redirect URI"),
-        );
+        ));
     }
 
     let scope = metadata.scope.unwrap_or_default();
@@ -1218,22 +1279,26 @@ async fn register(body: Bytes) -> Response {
         .iter()
         .find(|s| !KNOWN_SCOPES.contains(&s.as_str()))
     {
-        return registration_error("invalid_client_metadata", &format!("unknown scope {bad}"));
+        return Err(registration_error(
+            "invalid_client_metadata",
+            &format!("unknown scope {bad}"),
+        ));
     }
     for uri in [&metadata.client_uri, &metadata.logo_uri]
         .into_iter()
         .flatten()
     {
         if !is_web_url(uri) {
-            return registration_error(
+            return Err(registration_error(
                 "invalid_client_metadata",
                 &format!("{uri} isn't an http(s) URL"),
-            );
+            ));
         }
     }
 
+    let client_id = random_string(32);
     let client = Client {
-        client_id: random_string(32),
+        client_id: client_id.clone(),
         client_secret: (auth_method != AuthMethod::Public).then(|| random_string(32)),
         token_endpoint_auth_method: auth_method,
         redirect_uris,
@@ -1242,18 +1307,92 @@ async fn register(body: Bytes) -> Response {
         client_name: metadata.client_name,
         client_uri: metadata.client_uri,
         logo_uri: metadata.logo_uri,
+        registration_access_token: Some(random_string(128)),
+        registration_client_uri: Some(format!("http://localhost:9001/register/{client_id}")),
+        client_id_issued_at: Some(now_secs()),
+    };
+    Ok(client)
+}
+
+/// `GET` /register/{client_id}: Get the client
+async fn get_registered_client(
+    headers: HeaderMap,
+    Path(client_id): Path<String>,
+) -> Result<Response, Response> {
+    let client = validate_register(&headers, &client_id)?;
+    Ok((
+        StatusCode::OK,
+        [(CACHE_CONTROL, "no-store")],
+        Json(registration_answer(&client)),
+    )
+        .into_response())
+}
+
+async fn put_registered_client(
+    headers: HeaderMap,
+    Path(client_id): Path<String>,
+    body: Bytes,
+) -> Result<Response, Response> {
+    let old = validate_register(&headers, &client_id)?;
+    let request = serde_json::from_slice::<UpdateRequest>(&body).map_err(|_| {
+        registration_error(
+            "invalid_client_metadata",
+            "the body isn't client_metadata in json",
+        )
+    })?;
+    if request.client_id.as_deref() != Some(client_id.as_str()) {
+        return Err(registration_error(
+            "invalid_client_metadata",
+            "client_id must be this clients",
+        ));
+    }
+    if request.client_secret.is_some() && request.client_secret != old.client_secret {
+        return Err(registration_error(
+            "invalid_client_metadata",
+            "a client cant choose its secret",
+        ));
+    }
+    let mut new = client_from_metadata(request.metadata)?;
+    new.client_id = old.client_id.clone();
+    new.client_secret = old.client_secret.clone();
+    new.registration_access_token = old.registration_access_token.clone();
+    new.registration_client_uri = old.registration_client_uri.clone();
+    new.client_id_issued_at = old.client_id_issued_at;
+    let answer = registration_answer(&new);
+
+    let mut clients = CLIENTS.write().unwrap_or_else(PoisonError::into_inner);
+    let Some(slot) = clients.get_mut(&client_id) else {
+        return Err(invalid_register()); // deleted since validate_register
+    };
+    *slot = Arc::new(new);
+    Ok((StatusCode::OK, [(CACHE_CONTROL, "no-store")], Json(answer)).into_response())
+}
+
+async fn delete_registered_client(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Path(client_id): Path<String>,
+) -> Result<Response, Response> {
+    let _client = validate_register(&headers, &client_id)?;
+    let mut clients = CLIENTS.write().unwrap_or_else(PoisonError::into_inner);
+    clients.remove(&client_id);
+    app.db.remove(|doc| doc["client_id"] == client_id.as_str());
+    Ok(StatusCode::NO_CONTENT.into_response())
+}
+
+/// `POST /register`: a client introduces itself.
+async fn register(body: Bytes) -> Result<Response, Response> {
+    let Ok(metadata) = serde_json::from_slice::<ClientMetadata>(&body) else {
+        return Err(registration_error(
+            "invalid_client_metadata",
+            "the body isn't client metadata in JSON",
+        ));
     };
 
-    let mut answer = serde_json::to_value(&client).expect("a client serializes");
-    answer["response_types"] = json!(response_types);
-    answer["client_id_issued_at"] = json!(now_secs());
-    if let Some(secret) = &client.client_secret {
-        answer["client_secret"] = json!(secret);
-        answer["client_secret_expires_at"] = json!(0);
-    }
-    println!("Registered client {}", client.client_id);
+    let client = client_from_metadata(metadata)?;
+    let answer = registration_answer(&client);
     add_client(client);
-    (StatusCode::CREATED, Json(answer)).into_response()
+    Ok((StatusCode::CREATED, Json(answer)).into_response())
 }
 
 fn requested_scope(client: &Client, body: &HashMap<String, String>) -> Option<Vec<String>> {
@@ -1434,6 +1573,12 @@ async fn main() {
         )
         .route("/authorize", get(authorize))
         .route("/approve", post(approve))
+        .route(
+            "/register/{client_id}",
+            get(get_registered_client)
+                .put(put_registered_client)
+                .delete(delete_registered_client),
+        )
         .merge(token_endpoint)
         // No other site may frame our pages and trick the user into clicking (RFC 6749 §10.13).
         .layer(set_header(X_FRAME_OPTIONS, "DENY"))
