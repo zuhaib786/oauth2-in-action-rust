@@ -16,6 +16,7 @@ use std::{
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::{
     Form, Json, Router,
+    body::Bytes,
     extract::{Query, State},
     http::{
         HeaderMap, HeaderName, HeaderValue, StatusCode,
@@ -32,7 +33,7 @@ use oauth_common::{
     Db, build_url, build_url_with_fragment, context, decode_client_credentials, param,
     pkce_challenge, random_string, render,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use tokio::sync::Mutex;
 use tower_http::set_header::SetResponseHeaderLayer;
@@ -50,6 +51,10 @@ const PROTECTED_RESOURCE: &str = "http://localhost:9002/";
 /// can't be called back once it's out.
 const ACCESS_TOKEN_LIFETIME: u64 = 300;
 
+const KNOWN_SCOPES: [&str; 11] = [
+    "foo", "bar", "read", "write", "delete", "fruit", "veggies", "meats", "movies", "foods",
+    "music",
+];
 /// The public half of our signing key, as a JWK Set, served at /jwks. Made
 /// once from the private key: `n` from `openssl rsa -in keys/signing-key.pem
 /// -noout -modulus`, and the `kid` is the key's RFC 7638 thumbprint.
@@ -105,22 +110,74 @@ const PROTECTED_RESOURCES: &[ProtectedResource] = &[
 // Registered clients
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Debug, Serialize)]
+/// A client we know, built in or registered at /register, with every default
+/// filled in. Serialized, it's the client's metadata as RFC 7591 §2 spells
+/// it, without the secret. No `Debug`, so a stray `{:?}` can't print the
+/// secret either.
+#[derive(Clone, Serialize)]
 struct Client {
     client_id: String,
     /// `None` for a public client: one that can't keep a secret, like an app
-    /// running in a browser.
+    /// running in a browser. Never serialized: only /register's answer
+    /// carries it, through `RegistrationResponse`.
+    #[serde(skip_serializing)]
     client_secret: Option<String>,
+    /// How it must prove who it is at /token and /revoke.
+    token_endpoint_auth_method: TokenEndpointAuthMethod,
     redirect_uris: Vec<String>,
-    /// The scopes this client may ask for, separated by spaces.
-    scope: String,
     /// The grant types this client may use (RFC 7591 §2).
-    grant_types: Vec<String>,
+    grant_types: Vec<GrantType>,
+    /// What it may ask /authorize for. Follows from `grant_types`.
+    response_types: Vec<ResponseType>,
+    /// The scopes this client may ask for, separated by spaces.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    scope: String,
+    /// Shown on the approval page. Written by whoever registered the client.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_name: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_uri: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    logo_uri: Option<String>,
+    /// Seconds since 1970. 0 for the built-in clients, which were never registered.
+    client_id_issued_at: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TokenEndpointAuthMethod {
+    /// HTTP Basic (RFC 6749 §2.3.1). The default.
+    #[default]
+    ClientSecretBasic,
+    /// `client_id` and `client_secret` in the form body.
+    ClientSecretPost,
+    /// A public client: no secret to prove.
+    None,
+}
+
+/// Every grant type this server knows. Not all of them can be registered:
+/// see `REGISTRABLE_GRANT_TYPES`.
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum GrantType {
+    AuthorizationCode,
+    Implicit,
+    RefreshToken,
+    ClientCredentials,
+    Password,
+}
+
+impl GrantType {
+    /// A `grant_type` parameter, by the same names serde uses for /register,
+    /// so the two can't drift apart.
+    fn parse(value: &str) -> Option<Self> {
+        serde_json::from_value(json!(value)).ok()
+    }
 }
 
 impl Client {
-    fn allows_grant(&self, grant_type: &str) -> bool {
-        self.grant_types.iter().any(|g| g == grant_type)
+    fn allows_grant(&self, grant_type: GrantType) -> bool {
+        self.grant_types.contains(&grant_type)
     }
 
     fn has_redirect_uri(&self, redirect_uri: &str) -> bool {
@@ -158,52 +215,277 @@ fn is_loopback_ip(url: &Url) -> bool {
     }
 }
 
-static CLIENTS: LazyLock<Vec<Client>> = LazyLock::new(|| {
+fn get_default_clients() -> Vec<Client> {
     vec![
         Client {
             client_id: "oauth-client-1".into(),
             client_secret: Some("oauth-client-secret-1".into()),
+            token_endpoint_auth_method: TokenEndpointAuthMethod::ClientSecretBasic,
             redirect_uris: vec!["http://localhost:9000/callback".into()],
+            grant_types: vec![GrantType::AuthorizationCode, GrantType::RefreshToken],
+            response_types: vec![ResponseType::Code],
             scope: "foo bar read write delete fruit veggies meats movies foods music".into(),
-            grant_types: vec!["authorization_code".into(), "refresh_token".into()],
+            client_name: None,
+            client_uri: None,
+            logo_uri: None,
+            client_id_issued_at: 0,
         },
         Client {
             client_id: "oauth-client-implicit".into(),
             client_secret: None,
+            token_endpoint_auth_method: TokenEndpointAuthMethod::None,
             redirect_uris: vec!["http://localhost:9000/implicit".into()],
+            grant_types: vec![GrantType::Implicit],
+            response_types: vec![ResponseType::Token],
             scope: "foo bar".into(),
-            grant_types: vec!["implicit".into()],
+            client_name: None,
+            client_uri: None,
+            logo_uri: None,
+            client_id_issued_at: 0,
         },
         Client {
             client_id: "oauth-client-service".into(),
             client_secret: Some("oauth-client-secret-service".into()),
+            token_endpoint_auth_method: TokenEndpointAuthMethod::ClientSecretBasic,
             redirect_uris: vec![],
+            grant_types: vec![GrantType::ClientCredentials],
+            response_types: vec![],
             scope: "read write".into(),
-            grant_types: vec!["client_credentials".into()],
+            client_name: None,
+            client_uri: None,
+            logo_uri: None,
+            client_id_issued_at: 0,
         },
         Client {
             client_id: "oauth-native-client".into(),
             client_secret: None,
+            token_endpoint_auth_method: TokenEndpointAuthMethod::None,
             redirect_uris: vec!["http://127.0.0.1/callback".into()],
+            grant_types: vec![GrantType::AuthorizationCode, GrantType::RefreshToken],
+            response_types: vec![ResponseType::Code],
             scope: "foo bar".into(),
-            grant_types: vec!["authorization_code".into(), "refresh_token".into()],
+            client_name: None,
+            client_uri: None,
+            logo_uri: None,
+            client_id_issued_at: 0,
         },
         Client {
             client_id: "oauth-client-trusted".into(),
             client_secret: Some("oauth-client-secret-trusted".into()),
+            token_endpoint_auth_method: TokenEndpointAuthMethod::ClientSecretBasic,
             redirect_uris: vec![],
+            grant_types: vec![GrantType::Password, GrantType::RefreshToken],
+            response_types: vec![],
             scope: "foo bar read write".into(),
-            grant_types: vec!["password".into(), "refresh_token".into()],
+            client_name: None,
+            client_uri: None,
+            logo_uri: None,
+            client_id_issued_at: 0,
         },
     ]
-});
+}
 
-fn get_client(client_id: &str) -> Option<&'static Client> {
-    CLIENTS.iter().find(|client| client.client_id == client_id)
+// ---------------------------------------------------------------------------
+// Dynamic registration (RFC 7591)
+// ---------------------------------------------------------------------------
+
+/// What a self-registered client may ask for. The password and implicit
+/// grants stay with the built-in clients: that's the server's decision, not
+/// the client's.
+const REGISTRABLE_GRANT_TYPES: &[GrantType] = &[
+    GrantType::AuthorizationCode,
+    GrantType::RefreshToken,
+    GrantType::ClientCredentials,
+];
+
+/// /register's body, exactly as sent. `None` means the client didn't send
+/// that field, which isn't the same as sending an empty one. A value of the
+/// wrong type, or a grant type, response type or auth method we don't know,
+/// fails to parse. Unknown fields are ignored.
+#[derive(Deserialize)]
+struct RegistrationRequest {
+    /// Strings, not `Url`s: a bad one is `invalid_redirect_uri`, which a
+    /// parse error couldn't say.
+    redirect_uris: Option<Vec<String>>,
+    token_endpoint_auth_method: Option<TokenEndpointAuthMethod>,
+    grant_types: Option<Vec<GrantType>>,
+    response_types: Option<Vec<ResponseType>>,
+    scope: Option<String>,
+    client_name: Option<String>,
+    client_uri: Option<String>,
+    logo_uri: Option<String>,
+}
+
+/// Why /register refused (RFC 7591 §3.2.2).
+enum RegistrationError {
+    /// `invalid_redirect_uri`
+    RedirectUri(String),
+    /// `invalid_client_metadata`: anything else.
+    Metadata(String),
+}
+
+impl IntoResponse for RegistrationError {
+    fn into_response(self) -> Response {
+        let (error, description) = match self {
+            Self::RedirectUri(description) => ("invalid_redirect_uri", description),
+            Self::Metadata(description) => ("invalid_client_metadata", description),
+        };
+        println!("Refused a registration: {error}: {description}");
+        let body = json!({ "error": error, "error_description": description });
+        (StatusCode::BAD_REQUEST, Json(body)).into_response()
+    }
+}
+
+/// /register's answer (RFC 7591 §3.2.1): the client as registered, plus its
+/// secret. The one place a client secret is ever serialized.
+#[derive(Serialize)]
+struct RegistrationResponse<'a> {
+    #[serde(flatten)]
+    client: &'a Client,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret: Option<&'a str>,
+    /// 0: the secret never expires. Only sent along with a secret.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_secret_expires_at: Option<u64>,
+}
+
+fn is_valid_redirect_uri(redirect_uri: &str) -> bool {
+    let Ok(url) = Url::parse(redirect_uri) else {
+        return false;
+    };
+    if url.fragment().is_some() {
+        return false;
+    }
+    match url.scheme() {
+        "https" => true,
+        "http" => is_loopback_ip(&url) || url.host_str() == Some("localhost"),
+        _ => false,
+    }
+}
+
+fn is_web_uri(uri: &str) -> bool {
+    Url::parse(uri).is_ok_and(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+/// Turns a registration request into a client: checks it against R2 and R3,
+/// fills in the defaults, and gives it a new `client_id`, and a secret
+/// unless it's a public client.
+fn register_client(request: RegistrationRequest) -> Result<Client, RegistrationError> {
+    let redirect_uris = request.redirect_uris.unwrap_or_default();
+    for redirect_uri in redirect_uris.iter() {
+        if !is_valid_redirect_uri(redirect_uri) {
+            return Err(RegistrationError::RedirectUri(
+                "invalid redirect uri".into(),
+            ));
+        }
+    }
+    let grant_types = if let Some(grants) = &request.grant_types {
+        grants.clone()
+    } else {
+        vec![GrantType::AuthorizationCode]
+    };
+    if let Some(grant) = grant_types
+        .iter()
+        .find(|g| !REGISTRABLE_GRANT_TYPES.contains(g))
+    {
+        return Err(RegistrationError::Metadata(format!(
+            "{grant:?} cannot be registered"
+        )));
+    }
+    let contains_code = grant_types
+        .iter()
+        .any(|grant| grant == &GrantType::AuthorizationCode);
+    let contains_ccg = grant_types
+        .iter()
+        .any(|grant| grant == &GrantType::ClientCredentials);
+    if contains_code && redirect_uris.is_empty() {
+        return Err(RegistrationError::RedirectUri(
+            "empty redirect uri set".into(),
+        ));
+    }
+    let response_types = if let Some(response_types) = &request.response_types {
+        response_types.clone()
+    } else if contains_code {
+        vec![ResponseType::Code]
+    } else {
+        Vec::new()
+    };
+    if response_types
+        .iter()
+        .any(|response_type| response_type == &ResponseType::Token)
+    {
+        return Err(RegistrationError::Metadata(
+            "invalid response type 'token'".into(),
+        ));
+    }
+    if contains_code == response_types.is_empty() {
+        // if non empty then certainly code is there
+        // otherwise above check of not containing token will have caught it
+        return Err(RegistrationError::Metadata(
+            "incorrect response_type & code pair config".into(),
+        ));
+    }
+
+    let scope = request.scope.clone().unwrap_or_default();
+    if let Some(unknown) = scope.split_whitespace().find(|s| !KNOWN_SCOPES.contains(s)) {
+        return Err(RegistrationError::Metadata(format!(
+            "unknown scope {unknown}"
+        )));
+    }
+    if request
+        .client_uri
+        .as_deref()
+        .is_some_and(|uri| !is_web_uri(uri))
+    {
+        return Err(RegistrationError::Metadata("invalid client uri".into()));
+    }
+    if request
+        .logo_uri
+        .as_deref()
+        .is_some_and(|uri| !is_web_uri(uri))
+    {
+        return Err(RegistrationError::Metadata("invalid logo uri".into()));
+    }
+    let token_endpoint_auth_method = request
+        .token_endpoint_auth_method
+        .unwrap_or(TokenEndpointAuthMethod::ClientSecretBasic);
+    if contains_ccg && token_endpoint_auth_method == TokenEndpointAuthMethod::None {
+        return Err(RegistrationError::Metadata(
+            "Auth method `none` for CCG grant is not allowed".into(),
+        ));
+    }
+    let client_secret = match request.token_endpoint_auth_method {
+        Some(TokenEndpointAuthMethod::None) => None,
+        _ => Some(random_string(128)),
+    };
+    Ok(Client {
+        client_id: random_string(32),
+        client_secret,
+        redirect_uris: redirect_uris.clone(),
+        token_endpoint_auth_method,
+        grant_types,
+        response_types,
+        scope,
+        client_name: request.client_name.clone(),
+        client_uri: request.client_uri.clone(),
+        logo_uri: request.logo_uri.clone(),
+        client_id_issued_at: SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs(),
+    })
+}
+
+fn get_client(client_id: &str, clients: &[Client]) -> Option<Client> {
+    clients
+        .iter()
+        .find(|client| client.client_id == client_id)
+        .cloned()
 }
 
 /// What the client asks /authorize for.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum ResponseType {
     /// An authorization code, sent back in the query.
     Code,
@@ -221,21 +503,13 @@ impl ResponseType {
     }
 
     /// The grant type a client must be registered for to use this.
-    fn grant_type(self) -> &'static str {
+    fn grant_type(self) -> GrantType {
         match self {
-            Self::Code => "authorization_code",
-            Self::Token => "implicit",
+            Self::Code => GrantType::AuthorizationCode,
+            Self::Token => GrantType::Implicit,
         }
     }
 }
-
-/// The grant types the token endpoint knows.
-const TOKEN_GRANT_TYPES: &[&str] = &[
-    "authorization_code",
-    "refresh_token",
-    "client_credentials",
-    "password",
-];
 
 // ---------------------------------------------------------------------------
 // Users (resource owners)
@@ -465,6 +739,7 @@ struct ServerState {
     requests: HashMap<String, HashMap<String, String>>,
     /// The password grant's brute-force guard, by username.
     failed_logins: HashMap<String, FailedLogins>,
+    clients: Vec<Client>,
 }
 
 impl ServerState {
@@ -595,11 +870,11 @@ fn json_error(status: StatusCode, error: &str) -> Response {
 // Endpoints
 // ---------------------------------------------------------------------------
 
-async fn index() -> Response {
+async fn index(State(app): State<AppState>) -> Response {
     render(
         "index",
         context! {
-            clients => &*CLIENTS,
+            clients => &app.inner.lock().await.clients,
             auth_server => context! {
                 authorization_endpoint => AUTHORIZATION_ENDPOINT,
                 token_endpoint => TOKEN_ENDPOINT,
@@ -619,7 +894,7 @@ async fn authorize(
     let client_id = param(&query, "client_id");
     let redirect_uri = param(&query, "redirect_uri");
 
-    let Some(client) = get_client(client_id) else {
+    let Some(client) = get_client(client_id, &app.inner.lock().await.clients) else {
         println!("Unknown client {client_id}");
         return error_page("Unknown client");
     };
@@ -643,7 +918,7 @@ async fn authorize(
 
     if !client.allows_grant(response_type.grant_type()) {
         println!(
-            "Client {client_id} may not use the {} grant",
+            "Client {client_id} may not use the {:?} grant",
             response_type.grant_type()
         );
         return error_page("This client may not use that response type");
@@ -719,7 +994,8 @@ async fn approve(
         println!("Approval for scopes that weren't requested: {scope:?}");
         return error_page("Invalid scope");
     }
-    let client = get_client(param(&query, "client_id")).expect("client was checked in /authorize");
+    let client = get_client(param(&query, "client_id"), &state.clients)
+        .expect("client was checked in /authorize");
 
     match response_type {
         Some(ResponseType::Code) => {
@@ -740,7 +1016,7 @@ async fn approve(
         Some(ResponseType::Token) => {
             // The implicit grant: the token goes straight back to the browser,
             // and never with a refresh token (RFC 6749 §4.2.2).
-            let grant = Grant::new(client, scope, Some(user.preferred_username.clone()));
+            let grant = Grant::new(&client, scope, Some(user.preferred_username.clone()));
             let access_token = grant.issue_access_token(&app.db);
             let scope = grant.scope.join(" ");
             redirect_back(
@@ -757,44 +1033,58 @@ async fn approve(
     }
 }
 
-/// The token endpoint. The client calls this directly (not through the
-/// browser) to trade a grant, like an authorization code, for an access token.
-/// Works out which client is calling `/token` or `/revoke`: Basic auth or
-/// form parameters for confidential clients, `client_id` alone for public
-/// ones (RFC 6749 §2.3). `None` means it failed: answer 401 `invalid_client`.
-fn authenticate_client(
+/// Works out which client is calling `/token` or `/revoke`, and checks that
+/// it authenticated the way it registered (RFC 7591 §2): Basic for
+/// `client_secret_basic`, `client_id` and `client_secret` in the form for
+/// `client_secret_post`, `client_id` alone for a public client. `None` means
+/// it failed: answer 401 `invalid_client`.
+async fn authenticate_client(
     headers: &HeaderMap,
     body: &HashMap<String, String>,
-) -> Option<&'static Client> {
-    let mut client_id = None;
-    let mut client_secret = None;
-
-    // check the auth header
+    app: &AppState,
+) -> Option<Client> {
     let basic = headers
         .get("authorization")
         .and_then(|v| v.to_str().ok())
         .and_then(decode_client_credentials);
-    if let Some((id, secret)) = basic {
-        client_id = Some(id);
-        client_secret = Some(secret);
-    }
 
-    // otherwise, check the post body
-    if let Some(id) = body.get("client_id") {
-        if client_id.is_some() {
-            // if we've already seen the client's credentials in the authorization header, this is an error
+    // Which method did the client use, and what did it send?
+    let (client_id, client_secret, method) = match (basic, body.get("client_id")) {
+        (Some(_), Some(_)) => {
             println!("Client attempted to authenticate with multiple methods");
             return None;
         }
-        client_id = Some(id.clone());
-        client_secret = body.get("client_secret").cloned();
-    }
+        (Some((id, secret)), None) => {
+            (id, Some(secret), TokenEndpointAuthMethod::ClientSecretBasic)
+        }
+        (None, Some(id)) => match body.get("client_secret") {
+            Some(secret) => (
+                id.clone(),
+                Some(secret.clone()),
+                TokenEndpointAuthMethod::ClientSecretPost,
+            ),
+            None => (id.clone(), None, TokenEndpointAuthMethod::None),
+        },
+        (None, None) => {
+            println!("A request without client credentials");
+            return None;
+        }
+    };
 
-    let client_id = client_id.unwrap_or_default();
-    let Some(client) = get_client(&client_id) else {
+    let state = app.inner.lock().await;
+    let Some(client) = get_client(&client_id, &state.clients) else {
         println!("Unknown client {client_id}");
         return None;
     };
+
+    // The right secret sent the wrong way is still refused (12-1 R5).
+    if method != client.token_endpoint_auth_method {
+        println!(
+            "Client {client_id} registered {:?} but authenticated with {method:?}",
+            client.token_endpoint_auth_method
+        );
+        return None;
+    }
 
     let authenticated = match (&client.client_secret, &client_secret) {
         // a confidential client must prove it knows its secret
@@ -810,6 +1100,8 @@ fn authenticate_client(
     Some(client)
 }
 
+/// The token endpoint. The client calls this directly (not through the
+/// browser) to trade a grant, like an authorization code, for an access token.
 async fn token(
     State(app): State<AppState>,
     headers: HeaderMap,
@@ -819,28 +1111,30 @@ async fn token(
         return json_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
 
-    let Some(client) = authenticate_client(&headers, &body) else {
+    let Some(client) = authenticate_client(&headers, &body, &app).await else {
         return json_error(StatusCode::UNAUTHORIZED, "invalid_client");
     };
     let client_id = &client.client_id;
 
     // --- Which grant type is the client using, and may it? ---
-    let grant_type = param(&body, "grant_type");
-    if !TOKEN_GRANT_TYPES.contains(&grant_type) {
-        println!("Unknown grant type {grant_type}");
+    // The implicit grant gets its token from /authorize, never from here.
+    let Some(grant_type) = GrantType::parse(param(&body, "grant_type"))
+        .filter(|grant_type| *grant_type != GrantType::Implicit)
+    else {
+        println!("Unsupported grant type {}", param(&body, "grant_type"));
         return json_error(StatusCode::BAD_REQUEST, "unsupported_grant_type");
-    }
+    };
     if !client.allows_grant(grant_type) {
-        println!("Client {client_id} may not use the {grant_type} grant");
+        println!("Client {client_id} may not use the {grant_type:?} grant");
         return json_error(StatusCode::BAD_REQUEST, "unauthorized_client");
     }
 
     match grant_type {
-        "authorization_code" => authorization_code_grant(&app, client, &body).await,
-        "refresh_token" => refresh_token_grant(&app, client, &body),
-        "client_credentials" => client_credentials_grant(&app, client, &body),
-        "password" => password_grant(&app, client, &body).await,
-        _ => unreachable!("checked against TOKEN_GRANT_TYPES"),
+        GrantType::AuthorizationCode => authorization_code_grant(&app, &client, &body).await,
+        GrantType::RefreshToken => refresh_token_grant(&app, &client, &body),
+        GrantType::ClientCredentials => client_credentials_grant(&app, &client, &body),
+        GrantType::Password => password_grant(&app, &client, &body).await,
+        GrantType::Implicit => unreachable!("refused above"),
     }
 }
 
@@ -936,9 +1230,6 @@ fn token_response(access_token: &str, refresh_token: Option<&str>, scope: &[Stri
     Json(body).into_response()
 }
 
-/// The scopes a grant without a user's approval page gets: the requested
-/// ones if they're all allowed, every allowed one if none were requested,
-/// or `None` if the client asked for one it may not have.
 /// `POST /introspect` (RFC 7662): tells a protected resource whether a token
 /// is active, and what it's good for.
 async fn introspect(
@@ -994,7 +1285,7 @@ async fn revoke(
     let Some(body) = single_valued(pairs) else {
         return json_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
-    let Some(client) = authenticate_client(&headers, &body) else {
+    let Some(client) = authenticate_client(&headers, &body, &app).await else {
         return json_error(StatusCode::UNAUTHORIZED, "invalid_client");
     };
 
@@ -1032,6 +1323,9 @@ async fn revoke(
     StatusCode::OK.into_response()
 }
 
+/// The scopes a grant without a user's approval page gets: the requested
+/// ones if they're all allowed, every allowed one if none were requested,
+/// or `None` if the client asked for one it may not have.
 fn requested_scope(client: &Client, body: &HashMap<String, String>) -> Option<Vec<String>> {
     let cscope = split_scope(&client.scope);
     match body.get("scope") {
@@ -1169,9 +1463,34 @@ async fn password_grant(
     let grant = Grant::new(client, scope, Some(user.preferred_username.clone()));
     let access_token = grant.issue_access_token(&app.db);
     let refresh_token = client
-        .allows_grant("refresh_token")
+        .allows_grant(GrantType::RefreshToken)
         .then(|| grant.issue_refresh_token(&app.db));
     token_response(&access_token, refresh_token.as_deref(), &grant.scope)
+}
+
+/// `POST /register` (RFC 7591): a client introduces itself and gets a
+/// `client_id`. Everything in the body was written by whoever sent it.
+async fn register(State(app): State<AppState>, body: Bytes) -> Response {
+    // Parsed here rather than by axum's `Json`, which answers bad JSON with
+    // its own error instead of `invalid_client_metadata`.
+    let request: RegistrationRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(err) => return RegistrationError::Metadata(err.to_string()).into_response(),
+    };
+    let client = match register_client(request) {
+        Ok(client) => client,
+        Err(refusal) => return refusal.into_response(),
+    };
+
+    let answer = RegistrationResponse {
+        client: &client,
+        client_secret: client.client_secret.as_deref(),
+        client_secret_expires_at: client.client_secret.as_ref().map(|_| 0),
+    };
+    let response = (StatusCode::CREATED, Json(&answer)).into_response();
+    println!("Registered client {}", client.client_id);
+    app.inner.lock().await.clients.push(client);
+    response
 }
 
 /// A layer that puts `name: value` on every response.
@@ -1186,11 +1505,13 @@ async fn main() {
     let db = Db::shared();
     // clear the database on startup
     db.clear();
+    let clients = get_default_clients();
 
     let state = AppState {
         inner: Arc::default(),
         db,
     };
+    state.inner.lock().await.clients = clients;
 
     // A token response is a credential: no cache may keep it (RFC 6749 §5.1).
     // Neither may an introspection answer.
@@ -1198,6 +1519,7 @@ async fn main() {
         .route("/token", post(token))
         .route("/introspect", post(introspect))
         .route("/revoke", post(revoke))
+        .route("/register", post(register))
         .layer(set_header(CACHE_CONTROL, "no-store"))
         .layer(set_header(PRAGMA, "no-cache"));
 

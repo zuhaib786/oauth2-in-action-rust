@@ -3,13 +3,16 @@
 //! It gets an access token from the authorization server using the
 //! authorization code grant, then uses it to call the protected resource.
 //! When the access token stops working, it gets a new one with the
-//! refresh token. Each browser gets its own session (chapter 7).
+//! refresh token. Each browser gets its own session (chapter 7). It isn't
+//! typed into the authorization server: it registers itself the first time
+//! someone logs in (chapter 12).
 //!
 //! Run it with:  cargo run -p client
 
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex as StdMutex},
+    time::Duration,
 };
 
 use axum::{
@@ -35,29 +38,51 @@ struct AuthServer {
     authorization_endpoint: &'static str,
     token_endpoint: &'static str,
     revocation_endpoint: &'static str,
+    /// Where we introduce ourselves (RFC 7591).
+    registration_endpoint: &'static str,
 }
 
 const AUTH_SERVER: AuthServer = AuthServer {
     authorization_endpoint: "http://localhost:9001/authorize",
     token_endpoint: "http://localhost:9001/token",
     revocation_endpoint: "http://localhost:9001/revoke",
+    registration_endpoint: "http://localhost:9001/register",
 };
 
-// client information
+/// How long we wait for the authorization server to register us. Every login
+/// waits behind a registration in progress, so not long.
+const REGISTRATION_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// What we tell /register about ourselves. The `client_id` and secret are the
+/// server's to hand out: see `Registration`.
 struct ClientInfo {
-    client_id: &'static str,
-    client_secret: &'static str,
+    client_name: &'static str,
     redirect_uris: &'static [&'static str],
     /// The scopes we ask for, separated by spaces.
     scope: &'static str,
 }
 
 const CLIENT: ClientInfo = ClientInfo {
-    client_id: "oauth-client-1",
-    client_secret: "oauth-client-secret-1",
+    client_name: "OAuth in Action web client",
     redirect_uris: &["http://localhost:9000/callback"],
     scope: "foo bar read write delete fruit veggies meats movies foods music",
 };
+
+/// What /register gave us: our identity at the authorization server.
+#[derive(Clone)]
+struct Registration {
+    client_id: String,
+    client_secret: String,
+}
+
+impl Registration {
+    /// The `Authorization` header for /token and /revoke: HTTP Basic, the
+    /// `client_secret_basic` we registered (RFC 6749 §2.3.1).
+    fn basic_auth(&self) -> String {
+        let credentials = encode_client_credentials(&self.client_id, &self.client_secret);
+        format!("Basic {credentials}")
+    }
+}
 
 const PROTECTED_RESOURCE: &str = "http://localhost:9002/resource";
 const WORDS_API: &str = "http://localhost:9002/words";
@@ -87,6 +112,52 @@ type Session = Arc<Mutex<ClientState>>;
 #[derive(Clone, Default)]
 struct AppState {
     sessions: Arc<StdMutex<HashMap<String, Session>>>,
+    /// Our registration, once we have one. A tokio lock, held across the
+    /// request to /register, so two logins that start together register
+    /// once (R7).
+    registration: Arc<Mutex<Option<Registration>>>,
+}
+
+/// Our registration: the one we have, or a new one if this is the first
+/// login. After a restart of the authorization server it's gone there, so
+/// restart the client too.
+async fn registration(app: &AppState) -> Result<Registration, String> {
+    let mut registration = app.registration.lock().await;
+    if let Some(registration) = registration.as_ref() {
+        return Ok(registration.clone());
+    }
+
+    let metadata = json!({
+        "client_name": CLIENT.client_name,
+        "redirect_uris": CLIENT.redirect_uris,
+        "scope": CLIENT.scope,
+        "grant_types": ["authorization_code", "refresh_token"],
+        "token_endpoint_auth_method": "client_secret_basic",
+    });
+    let answer = reqwest::Client::new()
+        .post(AUTH_SERVER.registration_endpoint)
+        .timeout(REGISTRATION_TIMEOUT)
+        .json(&metadata)
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|err| format!("Couldn't register with the authorization server: {err}"))?;
+    let body: Value = answer.json().await.unwrap_or_default();
+
+    let (Some(client_id), Some(client_secret)) =
+        (body["client_id"].as_str(), body["client_secret"].as_str())
+    else {
+        return Err(format!(
+            "The registration answer had no client_id or secret: {body}"
+        ));
+    };
+    println!("Registered as client {client_id}");
+    let new = Registration {
+        client_id: client_id.to_string(),
+        client_secret: client_secret.to_string(),
+    };
+    *registration = Some(new.clone());
+    Ok(new)
 }
 
 const SESSION_COOKIE: &str = "session";
@@ -161,7 +232,15 @@ async fn index(Extension(session): Extension<Session>) -> Response {
     show_tokens(&*session.lock().await)
 }
 
-async fn authorize(Extension(session): Extension<Session>) -> Response {
+async fn authorize(
+    State(app): State<AppState>,
+    Extension(session): Extension<Session>,
+) -> Response {
+    // before taking this browser's lock: registering may take a moment
+    let registration = match registration(&app).await {
+        Ok(registration) => registration,
+        Err(err) => return error_page(&err),
+    };
     let mut s = session.lock().await;
     s.access_token = None;
     s.scope = None;
@@ -179,7 +258,7 @@ async fn authorize(Extension(session): Extension<Session>) -> Response {
         &[
             ("response_type", "code"),
             ("scope", CLIENT.scope),
-            ("client_id", CLIENT.client_id),
+            ("client_id", &registration.client_id),
             ("redirect_uri", CLIENT.redirect_uris[0]),
             ("state", &state),
             ("code_challenge", &code_challenge),
@@ -192,9 +271,14 @@ async fn authorize(Extension(session): Extension<Session>) -> Response {
 }
 
 async fn callback(
+    State(app): State<AppState>,
     Extension(session): Extension<Session>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Response {
+    let registration = match registration(&app).await {
+        Ok(registration) => registration,
+        Err(err) => return error_page(&err),
+    };
     let mut s = session.lock().await;
 
     // A state (and its verifier) is good for one callback, whatever happens next.
@@ -219,13 +303,7 @@ async fn callback(
 
     let tok_res = reqwest::Client::new()
         .post(AUTH_SERVER.token_endpoint)
-        .header(
-            "Authorization",
-            format!(
-                "Basic {}",
-                encode_client_credentials(CLIENT.client_id, CLIENT.client_secret)
-            ),
-        )
+        .header("Authorization", registration.basic_auth())
         // `.form(...)` sends the body as application/x-www-form-urlencoded
         .form(&[
             ("grant_type", "authorization_code"),
@@ -266,7 +344,10 @@ async fn callback(
     Redirect::to("/").into_response()
 }
 
-async fn fetch_resource(Extension(session): Extension<Session>) -> Response {
+async fn fetch_resource(
+    State(app): State<AppState>,
+    Extension(session): Extension<Session>,
+) -> Response {
     let mut s = session.lock().await;
 
     let Some(access_token) = s.access_token.clone() else {
@@ -290,10 +371,17 @@ async fn fetch_resource(Extension(session): Extension<Session>) -> Response {
             // The access token didn't work (maybe it expired). Try to get a
             // new one with the refresh token, if we have one.
             s.access_token = None;
-            if s.refresh_token.is_some() {
-                refresh_access_token(&mut s).await
-            } else {
-                render("error", context! { error => res.status().as_u16() })
+            if s.refresh_token.is_none() {
+                return render("error", context! { error => res.status().as_u16() });
+            }
+            let refreshed = match registration(&app).await {
+                Ok(registration) => refresh_tokens(&mut s, &registration).await,
+                Err(err) => Err(err),
+            };
+            match refreshed {
+                // try again
+                Ok(()) => Redirect::to("/fetch_resource").into_response(),
+                Err(err) => render("error", context! { error => err }),
             }
         }
         Err(err) => render(
@@ -303,26 +391,25 @@ async fn fetch_resource(Extension(session): Extension<Session>) -> Response {
     }
 }
 
-/// Trades our refresh token for a new access token, then sends the browser
-/// back to /fetch_resource to try again.
 /// Tells the authorization server we're done with our tokens (RFC 7009), then
 /// forgets them.
-async fn revoke(Extension(session): Extension<Session>) -> Response {
+async fn revoke(State(app): State<AppState>, Extension(session): Extension<Session>) -> Response {
+    // Only a registration we already have: holding tokens means we registered,
+    // and pressing Revoke without any shouldn't register us.
+    let registration = app.registration.lock().await.clone();
     let mut s = session.lock().await;
     // the refresh token first: it takes its whole grant with it
     for token in [s.refresh_token.take(), s.access_token.take()]
         .into_iter()
         .flatten()
     {
+        let Some(registration) = &registration else {
+            println!("Forgetting token {token}: we aren't registered, so it can't be ours");
+            continue;
+        };
         let answer = reqwest::Client::new()
             .post(AUTH_SERVER.revocation_endpoint)
-            .header(
-                "Authorization",
-                format!(
-                    "Basic {}",
-                    encode_client_credentials(CLIENT.client_id, CLIENT.client_secret)
-                ),
-            )
+            .header("Authorization", registration.basic_auth())
             .form(&[("token", token.as_str())])
             .send()
             .await;
@@ -336,19 +423,33 @@ async fn revoke(Extension(session): Extension<Session>) -> Response {
     Redirect::to("/").into_response()
 }
 
-async fn refresh_access_token(s: &mut ClientState) -> Response {
+/// The Refresh button (R8): a new access token now, with our registration,
+/// then back to the home page.
+async fn refresh(State(app): State<AppState>, Extension(session): Extension<Session>) -> Response {
+    let registration = match registration(&app).await {
+        Ok(registration) => registration,
+        Err(err) => return error_page(&err),
+    };
+    let mut s = session.lock().await;
+    if s.refresh_token.is_none() {
+        return error_page("No refresh token: log in first");
+    }
+    match refresh_tokens(&mut s, &registration).await {
+        Ok(()) => Redirect::to("/").into_response(),
+        Err(err) => error_page(&err),
+    }
+}
+
+/// Trades our refresh token for a new access token, and keeps the new
+/// refresh token the server rotated in (11-5). If it fails, the refresh
+/// token is forgotten and the user has to log in again.
+async fn refresh_tokens(s: &mut ClientState, registration: &Registration) -> Result<(), String> {
     let refresh_token = s.refresh_token.clone().unwrap_or_default();
     println!("Refreshing token {refresh_token}");
 
     let tok_res = reqwest::Client::new()
         .post(AUTH_SERVER.token_endpoint)
-        .header(
-            "Authorization",
-            format!(
-                "Basic {}",
-                encode_client_credentials(CLIENT.client_id, CLIENT.client_secret)
-            ),
-        )
+        .header("Authorization", registration.basic_auth())
         .form(&[
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),
@@ -370,15 +471,12 @@ async fn refresh_access_token(s: &mut ClientState) -> Response {
 
             s.scope = body["scope"].as_str().map(String::from);
             println!("Got scope: {:?}", s.scope);
-
-            // try again
-            Redirect::to("/fetch_resource").into_response()
+            Ok(())
         }
         _ => {
-            println!("No refresh token, asking the user to get a new access token");
-            // tell the user to get a new access token
+            println!("Refreshing failed, asking the user to get a new access token");
             s.refresh_token = None;
-            render("error", context! { error => "Unable to refresh token." })
+            Err("Unable to refresh token.".into())
         }
     }
 }
@@ -511,6 +609,7 @@ async fn main() {
         .route("/callback", get(callback))
         .route("/fetch_resource", get(fetch_resource))
         .route("/revoke", post(revoke))
+        .route("/refresh", post(refresh))
         .route("/words", get(words))
         .route("/get_words", get(get_words))
         .route("/add_word", get(add_word))
