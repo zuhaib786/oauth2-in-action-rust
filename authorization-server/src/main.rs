@@ -20,8 +20,8 @@ use axum::{
     http::{
         HeaderMap, HeaderName, HeaderValue, StatusCode,
         header::{
-            CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA, REFERRER_POLICY,
-            WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
+            AUTHORIZATION, CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, PRAGMA,
+            REFERRER_POLICY, WWW_AUTHENTICATE, X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
         },
     },
     response::{IntoResponse, Redirect, Response},
@@ -34,6 +34,7 @@ use oauth_common::{
 };
 use serde::Serialize;
 use serde_json::{Map, Value, json};
+use subtle::ConstantTimeEq;
 use tokio::sync::Mutex;
 use tower_http::set_header::SetResponseHeaderLayer;
 use url::{Host, Url};
@@ -243,7 +244,7 @@ const TOKEN_GRANT_TYPES: &[&str] = &[
 
 /// Someone who can approve clients. The approval page simply asks which user
 /// you are; only the password grant checks passwords.
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Serialize)]
 struct User {
     sub: String,
     preferred_username: String,
@@ -415,6 +416,7 @@ impl<'a> Grant<'a> {
             "scope": self.scope,
             "user": self.user,
             "grant_id": self.id,
+            "used": false,
         }));
         println!("Issuing refresh token {refresh_token}");
         refresh_token
@@ -589,6 +591,93 @@ fn error_page(error: &str) -> Response {
 /// A JSON error response from the token endpoint, e.g. `{"error": "invalid_grant"}`.
 fn json_error(status: StatusCode, error: &str) -> Response {
     (status, Json(json!({ "error": error }))).into_response()
+}
+
+/// 401 `invalid_client`, with a challenge naming the scheme to use. RFC 6749
+/// §5.2 requires the challenge when the caller tried HTTP Basic; sending it
+/// every time is simpler and harmless.
+fn invalid_client() -> Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        [(WWW_AUTHENTICATE, r#"Basic realm="localhost:9001""#)],
+        Json(json!({ "error": "invalid_client" })),
+    )
+        .into_response()
+}
+
+/// Compares secrets in constant time, so response timing doesn't reveal how
+/// much of a guessed secret was right.
+fn secrets_match(expected: &str, given: &str) -> bool {
+    expected.as_bytes().ct_eq(given.as_bytes()).into()
+}
+
+/// The `(id, secret)` from an `Authorization: Basic` header, if there is one.
+fn basic_credentials(headers: &HeaderMap) -> Option<(String, String)> {
+    headers
+        .get(AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(decode_client_credentials)
+}
+
+/// Who is calling `/token` or `/revoke` (RFC 6749 §2.3.1). A confidential
+/// client proves itself with HTTP Basic, or with `client_id` and
+/// `client_secret` in the form, never both at once. A public client sends
+/// only its `client_id`. Anything else gets `invalid_client`.
+fn authenticate_client(
+    headers: &HeaderMap,
+    body: &HashMap<String, String>,
+) -> Result<&'static Client, Response> {
+    let (client_id, client_secret) = match (basic_credentials(headers), body.get("client_id")) {
+        (Some(_), Some(_)) => {
+            println!("Client attempted to authenticate with multiple methods");
+            return Err(invalid_client());
+        }
+        (Some((id, secret)), None) => (id, Some(secret)),
+        (None, Some(id)) => (id.clone(), body.get("client_secret").cloned()),
+        (None, None) => {
+            println!("A request without client credentials");
+            return Err(invalid_client());
+        }
+    };
+    let Some(client) = get_client(&client_id) else {
+        println!("Unknown client {client_id}");
+        return Err(invalid_client());
+    };
+    let authenticated = match (&client.client_secret, &client_secret) {
+        // a confidential client must prove it knows its secret
+        (Some(expected), Some(given)) => secrets_match(expected, given),
+        // a public client has no secret to prove: its client_id is all we get
+        (None, None) => true,
+        _ => false,
+    };
+    if !authenticated {
+        println!("Client {client_id} failed to authenticate");
+        return Err(invalid_client());
+    }
+    Ok(client)
+}
+
+/// Which kind of token a database record belongs to.
+enum TokenKind {
+    Access,
+    Refresh,
+}
+
+/// The database record of one of our tokens, and its kind. An access token is
+/// a JWT we signed, found by its `jti`; a refresh token is found as itself.
+/// Both are tried, so no hint is needed.
+fn find_token_record(db: &Db, token: &str) -> Option<(TokenKind, Value)> {
+    match verify_access_token(token) {
+        Some(claims) => {
+            let jti = claims.get("jti")?;
+            let record = db.find_one(|doc| doc["jti"] == *jti)?;
+            Some((TokenKind::Access, record))
+        }
+        None => {
+            let record = db.find_one(|doc| doc["refresh_token"] == token)?;
+            Some((TokenKind::Refresh, record))
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -768,48 +857,11 @@ async fn token(
         return json_error(StatusCode::BAD_REQUEST, "invalid_request");
     };
 
-    // --- Who is calling? Authenticate the client. ---
-    let mut client_id = None;
-    let mut client_secret = None;
-
-    // check the auth header
-    let basic = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(decode_client_credentials);
-    if let Some((id, secret)) = basic {
-        client_id = Some(id);
-        client_secret = Some(secret);
-    }
-
-    // otherwise, check the post body
-    if let Some(id) = body.get("client_id") {
-        if client_id.is_some() {
-            // if we've already seen the client's credentials in the authorization header, this is an error
-            println!("Client attempted to authenticate with multiple methods");
-            return json_error(StatusCode::UNAUTHORIZED, "invalid_client");
-        }
-        client_id = Some(id.clone());
-        client_secret = body.get("client_secret").cloned();
-    }
-
-    let client_id = client_id.unwrap_or_default();
-    let Some(client) = get_client(&client_id) else {
-        println!("Unknown client {client_id}");
-        return json_error(StatusCode::UNAUTHORIZED, "invalid_client");
+    // --- Who is calling? ---
+    let client = match authenticate_client(&headers, &body) {
+        Ok(client) => client,
+        Err(refusal) => return refusal,
     };
-
-    let authenticated = match (&client.client_secret, &client_secret) {
-        // a confidential client must prove it knows its secret
-        (Some(expected), Some(given)) => expected == given,
-        // a public client has no secret to prove: its client_id is all we get
-        (None, None) => true,
-        _ => false,
-    };
-    if !authenticated {
-        println!("Client {client_id} failed to authenticate");
-        return json_error(StatusCode::UNAUTHORIZED, "invalid_client");
-    }
 
     // --- Which grant type is the client using, and may it? ---
     let grant_type = param(&body, "grant_type");
@@ -818,7 +870,10 @@ async fn token(
         return json_error(StatusCode::BAD_REQUEST, "unsupported_grant_type");
     }
     if !client.allows_grant(grant_type) {
-        println!("Client {client_id} may not use the {grant_type} grant");
+        println!(
+            "Client {} may not use the {grant_type} grant",
+            client.client_id
+        );
         return json_error(StatusCode::BAD_REQUEST, "unauthorized_client");
     }
 
@@ -923,9 +978,52 @@ fn token_response(access_token: &str, refresh_token: Option<&str>, scope: &[Stri
     Json(body).into_response()
 }
 
-/// The scopes a grant without a user's approval page gets: the requested
-/// ones if they're all allowed, every allowed one if none were requested,
-/// or `None` if the client asked for one it may not have.
+/// `POST /revoke` (RFC 7009): a client is done with one of its tokens. An
+/// access token dies alone; a refresh token takes its whole grant with it
+/// (§2.1). A token we don't know isn't an error (§2.2): the client wanted it
+/// gone, and it is.
+async fn revoke(
+    State(app): State<AppState>,
+    headers: HeaderMap,
+    Form(pairs): Form<Vec<(String, String)>>,
+) -> Response {
+    let Some(body) = single_valued(pairs) else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+    let client = match authenticate_client(&headers, &body) {
+        Ok(client) => client,
+        Err(refusal) => return refusal,
+    };
+    let Some(token) = body.get("token") else {
+        return json_error(StatusCode::BAD_REQUEST, "invalid_request");
+    };
+
+    // `token_type_hint` is ignored: it may be wrong (R2), and
+    // `find_token_record` tells the two kinds apart on its own.
+    let Some((kind, record)) = find_token_record(&app.db, token) else {
+        println!("Client {} revoked a token we don't know", client.client_id);
+        return StatusCode::OK.into_response();
+    };
+    // RFC 6749 §5.2 lists "issued to another client" under invalid_grant.
+    if record["client_id"] != client.client_id.as_str() {
+        println!(
+            "Client {} tried to revoke another client's token",
+            client.client_id
+        );
+        return json_error(StatusCode::BAD_REQUEST, "invalid_grant");
+    }
+    match kind {
+        TokenKind::Access => {
+            app.db.remove(|doc| doc["jti"] == record["jti"]);
+            println!("Client {} revoked an access token", client.client_id);
+        }
+        TokenKind::Refresh => {
+            revoke_grant(&app.db, record["grant_id"].as_str().unwrap_or_default());
+        }
+    }
+    StatusCode::OK.into_response()
+}
+
 /// `POST /introspect` (RFC 7662): tells a protected resource whether a token
 /// is active, and what it's good for.
 async fn introspect(
@@ -933,23 +1031,14 @@ async fn introspect(
     headers: HeaderMap,
     Form(body): Form<HashMap<String, String>>,
 ) -> Response {
-    let resource = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(decode_client_credentials)
-        .and_then(|(id, secret)| {
-            PROTECTED_RESOURCES
-                .iter()
-                .find(|r| r.resource_id == id && r.resource_secret == secret)
-        });
+    let resource = basic_credentials(&headers).and_then(|(id, secret)| {
+        PROTECTED_RESOURCES
+            .iter()
+            .find(|r| r.resource_id == id && secrets_match(r.resource_secret, &secret))
+    });
     let Some(resource) = resource else {
         println!("Introspection by someone who isn't a protected resource");
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(WWW_AUTHENTICATE, r#"Basic realm="introspection""#)],
-            Json(json!({ "error": "invalid_client" })),
-        )
-            .into_response();
+        return invalid_client();
     };
 
     let token = param(&body, "token");
@@ -972,6 +1061,9 @@ async fn introspect(
     Json(answer).into_response()
 }
 
+/// The scopes a grant without a user's approval page gets: the requested
+/// ones if they're all allowed, every allowed one if none were requested,
+/// or `None` if the client asked for one it may not have.
 fn requested_scope(client: &Client, body: &HashMap<String, String>) -> Option<Vec<String>> {
     let cscope = split_scope(&client.scope);
     match body.get("scope") {
@@ -1007,6 +1099,15 @@ fn refresh_token_grant(
         app.db.remove(|doc| doc["refresh_token"] == refresh_token);
         return json_error(StatusCode::BAD_REQUEST, "invalid_grant");
     }
+    let marked = app.db.update(
+        |doc| doc["refresh_token"] == refresh_token && doc["used"] != true,
+        |doc| doc["used"] = json!(true),
+    );
+    if marked == 0 {
+        println!("Refresh token {refresh_token} was used twice; revoking the grant");
+        revoke_grant(&app.db, token["grant_id"].as_str().unwrap_or_default());
+        return json_error(StatusCode::BAD_REQUEST, "invalid_grant");
+    }
 
     // The new access token joins the refresh token's grant.
     let grant = Grant {
@@ -1015,9 +1116,10 @@ fn refresh_token_grant(
         scope: serde_json::from_value(token["scope"].clone()).unwrap_or_default(),
         user: token["user"].as_str().map(String::from),
     };
+    let new_refresh_token = grant.issue_refresh_token(&app.db);
     let access_token = grant.issue_access_token(&app.db);
     println!("for refresh token {refresh_token}");
-    token_response(&access_token, Some(refresh_token), &grant.scope)
+    token_response(&access_token, Some(&new_refresh_token), &grant.scope)
 }
 
 /// grant_type=client_credentials: the client gets a token for itself. No
@@ -1132,6 +1234,7 @@ async fn main() {
         )
         .route("/authorize", get(authorize))
         .route("/approve", post(approve))
+        .route("/revoke", post(revoke))
         .merge(token_endpoint)
         // No other site may frame our pages and trick the user into clicking (RFC 6749 §10.13).
         .layer(set_header(X_FRAME_OPTIONS, "DENY"))

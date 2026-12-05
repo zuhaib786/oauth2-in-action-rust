@@ -10,5 +10,7 @@
         <a class="btn btn-default" href="/produce">Access the Produce API</a>
         <a class="btn btn-default" href="/favorites">Access the Favorites API</a>
         <a class="btn btn-link" href="/implicit">Browser-only client</a>
+        {# A POST, so a link or an <img> on another site can't trigger it; the SameSite=Lax session cookie keeps other sites' forms out too. #}
+        <form method="post" action="/revoke"><button type="submit" class="btn btn-danger">Revoke Tokens</button></form>
       </div>
 {% endblock %}

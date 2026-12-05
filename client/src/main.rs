@@ -21,7 +21,7 @@ use axum::{
     },
     middleware::{self, Next},
     response::{IntoResponse, Redirect, Response},
-    routing::get,
+    routing::{get, post},
 };
 use oauth_common::{
     build_url, context, encode_client_credentials, param, pkce_challenge, random_string, render,
@@ -34,11 +34,14 @@ use tower_http::set_header::SetResponseHeaderLayer;
 struct AuthServer {
     authorization_endpoint: &'static str,
     token_endpoint: &'static str,
+    /// Where we tell it we're done with a token (RFC 7009).
+    revocation_endpoint: &'static str,
 }
 
 const AUTH_SERVER: AuthServer = AuthServer {
     authorization_endpoint: "http://localhost:9001/authorize",
     token_endpoint: "http://localhost:9001/token",
+    revocation_endpoint: "http://localhost:9001/revoke",
 };
 
 // client information
@@ -217,13 +220,7 @@ async fn callback(
 
     let tok_res = reqwest::Client::new()
         .post(AUTH_SERVER.token_endpoint)
-        .header(
-            "Authorization",
-            format!(
-                "Basic {}",
-                encode_client_credentials(CLIENT.client_id, CLIENT.client_secret)
-            ),
-        )
+        .header("Authorization", client_basic_auth())
         // `.form(...)` sends the body as application/x-www-form-urlencoded
         .form(&[
             ("grant_type", "authorization_code"),
@@ -301,6 +298,48 @@ async fn fetch_resource(Extension(session): Extension<Session>) -> Response {
     }
 }
 
+/// The `Authorization` header that proves to the authorization server who we
+/// are: HTTP Basic, with the id and secret form-encoded first (RFC 6749 §2.3.1).
+fn client_basic_auth() -> String {
+    let credentials = encode_client_credentials(CLIENT.client_id, CLIENT.client_secret);
+    format!("Basic {credentials}")
+}
+
+/// The Revoke button (R4): forgets our tokens, then tells the authorization
+/// server we're done with them (RFC 7009). The refresh token goes first,
+/// because revoking it takes the whole grant, access token included. The
+/// access token is revoked too, for when there's no refresh token.
+async fn revoke(Extension(session): Extension<Session>) -> Response {
+    let (refresh_token, access_token) = {
+        let mut s = session.lock().await;
+        s.scope = None;
+        (s.refresh_token.take(), s.access_token.take())
+    }; // not held across the requests below
+    if let Some(token) = refresh_token {
+        revoke_token(&token, "refresh_token").await;
+    }
+    if let Some(token) = access_token {
+        revoke_token(&token, "access_token").await;
+    }
+    Redirect::to("/").into_response()
+}
+
+/// Asks the authorization server to revoke one token. A failure is only
+/// logged: the user wanted the token gone, and we've forgotten it either way.
+async fn revoke_token(token: &str, hint: &str) {
+    let res = reqwest::Client::new()
+        .post(AUTH_SERVER.revocation_endpoint)
+        .header("Authorization", client_basic_auth())
+        .form(&[("token", token), ("token_type_hint", hint)])
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status);
+    match res {
+        Ok(_) => println!("Revoked {hint} {token}"),
+        Err(e) => println!("Couldn't revoke {hint} {token}: {e}"),
+    }
+}
+
 /// Trades our refresh token for a new access token, then sends the browser
 /// back to /fetch_resource to try again.
 async fn refresh_access_token(s: &mut ClientState) -> Response {
@@ -309,13 +348,7 @@ async fn refresh_access_token(s: &mut ClientState) -> Response {
 
     let tok_res = reqwest::Client::new()
         .post(AUTH_SERVER.token_endpoint)
-        .header(
-            "Authorization",
-            format!(
-                "Basic {}",
-                encode_client_credentials(CLIENT.client_id, CLIENT.client_secret)
-            ),
-        )
+        .header("Authorization", client_basic_auth())
         .form(&[
             ("grant_type", "refresh_token"),
             ("refresh_token", refresh_token.as_str()),
@@ -484,6 +517,7 @@ async fn main() {
         .route("/produce", get(produce))
         .route("/favorites", get(favorites))
         .route("/implicit", get(implicit))
+        .route("/revoke", post(revoke))
         .layer(middleware::from_fn_with_state(state.clone(), with_session))
         // Keep codes and tokens in URLs out of the Referer header (RFC 9700 §4.2).
         .layer(SetResponseHeaderLayer::overriding(
